@@ -46,9 +46,18 @@ GpuIrqMask() {
     DoRoot sh "$plugin_install_dir/bin/gpu_irq.sh" "$1" || Log "GPU interrupts not moved"
 }
 
+# S928X: SurfaceFlinger and the hardware composer off CPU0 for the same reason
+# (else a composer thread waiting there makes SurfaceFlinger skip a video frame
+# now and then); see bin/display_cpus.sh
+DisplayCpus() {
+    [ "$platform" = s5 ] || return 0
+    DoRoot sh "$plugin_install_dir/bin/display_cpus.sh" "$1" || Log "display threads not moved"
+}
+
 Install()
 {
     GpuIrqMask 2
+    DisplayCpus nocpu0
 
     if [ -e "$legacy_boot_script" ]; then
        Log "Removing legacy boot script: '$legacy_boot_script'"
@@ -109,6 +118,7 @@ Uninstall()
     Do rm -f "$installed_dv_lib"
     DoRoot rmmod dvfel
     GpuIrqMask all
+    DisplayCpus all
     sync
 }
 

@@ -238,7 +238,7 @@ the first MVC file is to play in 3D.
 |---|---|
 | `kernel/` | `dvfel` kernel module (GPL-2.0+): vfm node between video_composer and video_render, VICP A, EL import, GPU job interface with direct display buffers, lead time (`dvfel_uapi.h`). Builds for the Dune 5.4 GKI kernel. |
 | `kernel/sc2/` | `dvfel` kernel module for the Amlogic S905X4 (SC2, GPL-2.0+): `dveldec` vframe provider for the Dolby Vision driver, BL/EL pairing by the player's hints (pts + RPU CRC), kprobes on the driver, EL release fences (`dvfel_sc2_uapi.h`). Builds for the Dune 5.4.125 SC2 kernel. |
-| `kernel/dune-plugin/` | The Dune HD firmware plugin `s928x_dvfel` (r25): Dune HD's `bin/ctl.sh` (module at boot, libdvfelplay to `config/`) plus `bin/gpu_irq.sh` (S928X: the GPU interrupts off CPU0), `build-plugin.sh` for the zip. |
+| `kernel/dune-plugin/` | The Dune HD firmware plugin `s928x_dvfel` (r25): Dune HD's `bin/ctl.sh` (module at boot, libdvfelplay to `config/`) plus, on the S928X, `bin/gpu_irq.sh` (the GPU interrupts off CPU0) and `bin/display_cpus.sh` (SurfaceFlinger and the hardware composer off CPU0), `build-plugin.sh` for the zip. |
 | `libdvfelplay/` | The player side as a C library (GPL-2.0+): access unit filter (P7 → P8.1, EL extraction), EL decoder, GPU composer (`felgpu`), BL/EL pairing, vsync-aligned render times, lead time, the S905X4 path (EL pictures to the SC2 module), the bundled modules and their installer. `include/dvfelplay.h` is the API. Builds with NDK r28c. |
 | `kernel/mvc3d/` | `mvc3d` kernel module (GPL-2.0+): vfm node between video_composer and video_render that replaces the frames by user space's frame packed pictures (`mvc3d_uapi.h`), lead time, and the HDMI frame packing probes for the stock hdmitx21 (R22 and R24). |
 | `libmvc3dplay/` | 3D MVC, player side (GPL-2.0+): the library in the player, `mvc3dhelper` (static aarch64: edge264-mvc decoding, frame packing), the bundled module and its installer, `edge264/` (edge264-mvc at `5757e71` + the picture tag patch). `include/mvc3dplay.h` is the API. |
@@ -305,6 +305,12 @@ the first MVC file is to play in 3D.
 
 ## Changes
 
+- **Dune HD plugin `2026.12.02.2-0.2.24`** (no new APK; modules and libdvfelplay unchanged): **the occasional
+  dropped frame in FEL films on firmware 261128 (S928X) fixed.** With `2026.12.02.1` a single frame could still be
+  lost now and then (about one every 4–8 s; not in every playback). With `dovi.ko` 2.6 the vsync interrupt keeps CPU0
+  busy for 6–17 ms at every vsync; a hardware composer thread waiting on CPU0 handed the next video frame to the
+  video composer late, and SurfaceFlinger skipped a frame. The plugin now also keeps every SurfaceFlinger and
+  hardware composer thread off CPU0 (`bin/display_cpus.sh`, S928X only): 0 frames lost in 44 s FEL runs, before 3–28.
 - **Dune HD plugin `2026.12.02.1-0.2.24`** (no new APK; modules and libdvfelplay `2026.11.17.1` as in 0.2.22):
   **FEL stutter on the Dune HD firmware `261128_0347_r25` (S928X) fixed.** That firmware brings `dovi.ko` 2.6,
   whose Dolby Vision control path runs in the vsync interrupt on CPU0 for up to ~5 ms on some frames; the GPU's
