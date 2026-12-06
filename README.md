@@ -305,6 +305,13 @@ the first MVC file is to play in 3D.
 
 ## Changes
 
+- **Dune HD plugin `2026.12.06.1-0.2.24`** (no new APK; new S928X module `dvfel 2026.12.06.1`, libdvfelplay
+  unchanged): **the hitch about every 40 s in FEL films on firmware 261128 (S928X) fixed.** dvfel gives each frame
+  the vsync it is due in from the moment it takes it from the video composer and from the frames' times; when these
+  differed by a vsync it trusted the times only 16 frames in a row. With `dovi.ko` 2.6 the composer often hands the
+  frames over 9–10 ms after the vsync for dozens of frames, so one vsync got no new frame and a later one two. Now a
+  frame taken late in the period always goes by the times; one taken right after the vsync keeps its vsync. 12-minute
+  profile 7 FEL runs on firmware 261128: 18 such hitches before, 0 now; on the older 261101 none either.
 - **Dune HD plugin `2026.12.02.2-0.2.24`** (no new APK; modules and libdvfelplay unchanged): **the occasional
   dropped frame in FEL films on firmware 261128 (S928X) fixed.** With `2026.12.02.1` a single frame could still be
   lost now and then (about one every 4–8 s; not in every playback). With `dovi.ko` 2.6 the vsync interrupt keeps CPU0
