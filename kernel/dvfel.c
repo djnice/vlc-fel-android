@@ -341,6 +341,7 @@ struct dvfel_dev {
 	u32 in_seq;		/* frames taken since the upstream (re)started */
 	u32 get_vsync;		/* vc_pace: vsync of the last take, takes in it */
 	int gets_this_vsync;
+	bool a_waited;		/* stage A stopped with a frame waiting (no slot, pacing) */
 	bool vc_on;		/* VC_MAP_ID routes video_composer.0 through dvfel */
 	struct work_struct vc_work;
 	/*
@@ -429,7 +430,6 @@ struct dvfel_dev {
 	u64 ch_pts;
 	u32 ch_orig;
 	int ch_late;
-	int ch_drift;		/* takes in a row a vsync off the chain the same way (+/-) */
 	/* shown vsync minus due vsync: <0, 0, 1, 2, 3, 4+; the lead in use */
 	u64 av_hist[6];
 	s64 av_sum_us;
@@ -796,9 +796,10 @@ static int lead_phase_us = 6000;
 module_param(lead_phase_us, int, 0644);
 MODULE_PARM_DESC(lead_phase_us, "a frame taken this long after a vsync was released mid-period (due next vsync)");
 
-static int chain_drift_ms = 10000;
-module_param(chain_drift_ms, int, 0644);
-MODULE_PARM_DESC(chain_drift_ms, "takes a vsync off the due chain the same way this long in a row move the chain");
+
+static int due_debug;
+module_param(due_debug, int, 0644);
+MODULE_PARM_DESC(due_debug, "log the due chain's decisions (a take off the chain, a new chain)");
 
 int is_in_vsync_isr(void);
 
@@ -875,12 +876,15 @@ static u32 due_of_locked(struct dvfel_dev *d, struct vframe_s *vf, bool *hold)
 {
 	s64 phase, p = d->vs_period;
 	u32 orig, lead_vs = 0;
+	bool late_take, waited = d->a_waited;
 
 	*hold = false;
+	d->a_waited = false;
 	if (!d->vs_ts || p <= 0)
 		return 0;
 	orig = vs_at(d, ktime_get(), &phase);
-	if (phase >= (s64)lead_phase_us * NSEC_PER_USEC)
+	late_take = phase >= (s64)lead_phase_us * NSEC_PER_USEC;
+	if (late_take)
 		orig++;
 	if (d->ch_valid && vf->pts_us64 > d->ch_pts &&
 	    vf->pts_us64 - d->ch_pts < USEC_PER_SEC) {
@@ -888,36 +892,44 @@ static u32 due_of_locked(struct dvfel_dev *d, struct vframe_s *vf, bool *hold)
 		u32 c = d->ch_orig + (u32)div64_s64(da + p / 2, p);
 		s32 off = (s32)(orig - c);
 
-		if (off > 1) {
-			/* taken later than it came (no free slot): from the chain (a while) */
+		if (due_debug && off)
+			pr_info(DRV_NAME ": due off %d (orig %u chain %u, late take %d, late %d, pts +%lld us, phase %lld us)\n",
+				off, orig, c, late_take, d->ch_late, div_s64(da, NSEC_PER_USEC),
+				div_s64(phase, NSEC_PER_USEC));
+		if (late_take && (off == 0 || off == 1)) {
+			/*
+			 * Taken past lead_phase_us: either released mid-period (due the
+			 * next vsync) or released at the vsync and taken late - with
+			 * dovi.ko 2.6 the composer hands frames over 9-10 ms after the
+			 * vsync for dozens in a row. The chain tells which, for every
+			 * such take: it mended only 16 in a row, then the due vsync moved
+			 * (one vsync with no new frame, a later one with two - about
+			 * every 40 s on firmware 261128). A take right after the vsync
+			 * keeps its own vsync: the arrival times jitter by up to half a
+			 * period, the take does not.
+			 */
+			if (off)
+				d->lead_chained++;
+			orig = c;
+			d->ch_late = 0;
+		} else if (off > 0 && (waited || late_take)) {
+			/*
+			 * taken later than it came (no free slot, pacing): from the
+			 * chain (a while). Not for a take that waited for nothing:
+			 * its arrival time a half period early (the composer's pts
+			 * jitter) put it on the vsync of the frame before - two frames
+			 * due in one vsync, and 16 takes later one with none
+			 */
 			if (++d->ch_late <= 16) {
 				orig = c;
 				d->lead_chained++;
 			}
-			d->ch_drift = 0;
-		} else if (off == 1 || off == -1) {
-			/*
-			 * A vsync off: the take's own phase is the noisy one (with
-			 * dovi.ko 2.6 the composer hands frames over 9-10 ms after the
-			 * vsync for dozens in a row; a lone frame of a few ms late or a
-			 * mid-period one), the composer's arrival times are exact: the
-			 * chain decides. It gave up after 16 takes, and the due vsync
-			 * moved: one vsync with no new frame, a later one with two
-			 * (about every 40 s on firmware 261128). Only a whole run off
-			 * the same way (chain_drift_ms: an anchor taken wrong) moves it.
-			 */
-			d->ch_late = 0;
-			d->ch_drift = (d->ch_drift > 0) == (off > 0) && d->ch_drift ? d->ch_drift + off : off;
-			if (abs(d->ch_drift) * div64_s64(p, NSEC_PER_MSEC) < chain_drift_ms) {
-				orig = c;
-				d->lead_chained++;
-			} else {
-				d->ch_drift = 0;
-			}
 		} else {
 			d->ch_late = 0;
-			d->ch_drift = 0;
 		}
+	} else if (due_debug && d->ch_valid) {
+		pr_info(DRV_NAME ": due chain new at %u (pts %+lld us, phase %lld us)\n", orig,
+			(s64)vf->pts_us64 - (s64)d->ch_pts, div_s64(phase, NSEC_PER_USEC));
 	}
 	d->ch_valid = true;
 	d->ch_pts = vf->pts_us64;
@@ -1056,7 +1068,6 @@ static void dvfel_reset_locked(struct dvfel_dev *d)
 	d->shown_new = false;
 	d->outq_head = d->outq_cnt = 0;
 	d->ch_valid = false;
-	d->ch_drift = 0;
 	/* pending entries of the old generation are dropped by stage B */
 	for (i = 0; i < d->nslots; i++) {
 		struct dvfel_slot *s = &d->slots[i];
@@ -2247,8 +2258,12 @@ static int dvfel_thread_a(void *data)
 			int j = -1;
 			u32 gen, w, h;
 
-			if (!vc_may_get(d))
+			if (!vc_may_get(d)) {
+				/* (a frame there waits for the next vsync) */
+				if (vf_peek(DRV_NAME))
+					d->a_waited = true;
 				break;
+			}
 			spin_lock_irqsave(&d->lock, flags);
 			if (!d->prov_reg || d->leaving || d->pend_cnt >= QUEUE_LEN || !pass_free(d)) {
 				spin_unlock_irqrestore(&d->lock, flags);
@@ -2278,6 +2293,7 @@ static int dvfel_thread_a(void *data)
 					dvfel_dbg("all slots held after a reset: pass a frame through\n");
 				} else if (!s || (gpu && j < 0)) {
 					d->slot_waits++;
+					d->a_waited = true;
 					spin_unlock_irqrestore(&d->lock, flags);
 					break;
 				} else {
@@ -2322,8 +2338,11 @@ static int dvfel_thread_a(void *data)
 				/* input cadence: vsyncs since the previous frame taken */
 				u32 nv = (u32)get_vsync_count(0);
 
-				if (d->in_any)
+				if (d->in_any) {
 					d->in_gap[min_t(u32, nv - d->in_vsync, 4)]++;
+					if (due_debug && nv - d->in_vsync != 1)
+						pr_info(DRV_NAME ": due input gap %u at vsync %u\n", nv - d->in_vsync, nv);
+				}
 				d->in_vsync = nv;
 				d->in_any = true;
 			}
@@ -2710,8 +2729,11 @@ static struct vframe_s *dvfel_get(void *op_arg)
 		if (d->vc_upstream) {
 			u32 now = (u32)get_vsync_count(0);
 
-			if (d->disp_any)
+			if (d->disp_any) {
 				d->disp_gap[min_t(u32, now - d->disp_vsync, 4)]++;
+				if (due_debug && now - d->disp_vsync != 1)
+					pr_info(DRV_NAME ": due display gap %u at vsync %u\n", now - d->disp_vsync, now);
+			}
 			d->disp_vsync = now;
 			d->disp_any = true;
 		}
