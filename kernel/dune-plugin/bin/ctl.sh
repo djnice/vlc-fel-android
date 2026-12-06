@@ -54,6 +54,22 @@ DisplayCpus() {
     DoRoot sh "$plugin_install_dir/bin/display_cpus.sh" "$1" || Log "display threads not moved"
 }
 
+# S928X: a frame dvfel takes from the video composer later than this after a vsync counts as released mid-period
+# (shown a vsync later). With dovi.ko 2.6 the composer hands frames over 9-10 ms after the vsync in long runs (its
+# vsync interrupt takes 2-11 ms): past the module's 6 ms they were pushed a vsync later, its pts chain mends only 16
+# in a row - then one vsync showed no new frame and a later one two (a hitch about every 40 s in FEL films).
+# 15 ms: none in 150 s on a Pro One 8K Plus (4 at 6 ms). A runtime parameter of the module (0644)
+LeadPhase() {
+    [ "$platform" = s5 ] || return 0
+    p=/sys/module/dvfel/parameters/lead_phase_us
+    if [ ! -e "$p" ]; then
+        Log "lead_phase_us: not a parameter of this module"
+        return 0
+    fi
+    DoRoot sh "$plugin_install_dir/bin/lead_phase.sh" "$1" || Log "lead_phase_us not set"
+    Log "lead_phase_us: $(cat $p)"
+}
+
 Install()
 {
     GpuIrqMask 2
@@ -83,6 +99,7 @@ Install()
         i=0; while [ ! -e /dev/dvfel ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
         DoRoot chmod 666 /dev/dvfel
     fi
+    LeadPhase 15000
 
     my_cksum=$(Cksum "$my_dv_lib")
     Log "$my_dv_lib cksum: '$my_cksum'"
