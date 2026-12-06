@@ -429,6 +429,7 @@ struct dvfel_dev {
 	u64 ch_pts;
 	u32 ch_orig;
 	int ch_late;
+	int ch_drift;		/* takes in a row a vsync off the chain the same way (+/-) */
 	/* shown vsync minus due vsync: <0, 0, 1, 2, 3, 4+; the lead in use */
 	u64 av_hist[6];
 	s64 av_sum_us;
@@ -795,6 +796,10 @@ static int lead_phase_us = 6000;
 module_param(lead_phase_us, int, 0644);
 MODULE_PARM_DESC(lead_phase_us, "a frame taken this long after a vsync was released mid-period (due next vsync)");
 
+static int chain_drift_ms = 10000;
+module_param(chain_drift_ms, int, 0644);
+MODULE_PARM_DESC(chain_drift_ms, "takes a vsync off the due chain the same way this long in a row move the chain");
+
 int is_in_vsync_isr(void);
 
 /* in the display's vsync interrupt: count it, track the period */
@@ -881,15 +886,37 @@ static u32 due_of_locked(struct dvfel_dev *d, struct vframe_s *vf, bool *hold)
 	    vf->pts_us64 - d->ch_pts < USEC_PER_SEC) {
 		s64 da = (s64)(vf->pts_us64 - d->ch_pts) * NSEC_PER_USEC;
 		u32 c = d->ch_orig + (u32)div64_s64(da + p / 2, p);
+		s32 off = (s32)(orig - c);
 
-		if ((s32)(orig - c) > 0) {
-			/* taken later than it came: from the chain (a while) */
+		if (off > 1) {
+			/* taken later than it came (no free slot): from the chain (a while) */
 			if (++d->ch_late <= 16) {
 				orig = c;
 				d->lead_chained++;
 			}
+			d->ch_drift = 0;
+		} else if (off == 1 || off == -1) {
+			/*
+			 * A vsync off: the take's own phase is the noisy one (with
+			 * dovi.ko 2.6 the composer hands frames over 9-10 ms after the
+			 * vsync for dozens in a row; a lone frame of a few ms late or a
+			 * mid-period one), the composer's arrival times are exact: the
+			 * chain decides. It gave up after 16 takes, and the due vsync
+			 * moved: one vsync with no new frame, a later one with two
+			 * (about every 40 s on firmware 261128). Only a whole run off
+			 * the same way (chain_drift_ms: an anchor taken wrong) moves it.
+			 */
+			d->ch_late = 0;
+			d->ch_drift = (d->ch_drift > 0) == (off > 0) && d->ch_drift ? d->ch_drift + off : off;
+			if (abs(d->ch_drift) * div64_s64(p, NSEC_PER_MSEC) < chain_drift_ms) {
+				orig = c;
+				d->lead_chained++;
+			} else {
+				d->ch_drift = 0;
+			}
 		} else {
 			d->ch_late = 0;
+			d->ch_drift = 0;
 		}
 	}
 	d->ch_valid = true;
@@ -1029,6 +1056,7 @@ static void dvfel_reset_locked(struct dvfel_dev *d)
 	d->shown_new = false;
 	d->outq_head = d->outq_cnt = 0;
 	d->ch_valid = false;
+	d->ch_drift = 0;
 	/* pending entries of the old generation are dropped by stage B */
 	for (i = 0; i < d->nslots; i++) {
 		struct dvfel_slot *s = &d->slots[i];
