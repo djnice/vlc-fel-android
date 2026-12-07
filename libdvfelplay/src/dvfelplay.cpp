@@ -92,7 +92,7 @@
 #define DRM_FORMAT_ABGR2101010 0x30334241 /* 'AB30' */
 #endif
 
-#define DVFP_VERSION "2026.12.06.1"
+#define DVFP_VERSION "2026.12.07.1"
 
 namespace
 {
@@ -1072,6 +1072,8 @@ private:
   std::deque<ElPacket> m_elQueue;
   std::map<int64_t, ElFrame> m_elFrames; // by display pts
   std::map<int64_t, uint32_t> m_crcByPts; // RPU CRC of the packets given to the decoder
+  int m_deepMatchLogged{0}; // (PtsForRpuCrc: matches past CRC_SEARCH logged)
+  int m_missRun{0}; // (PtsForRpuCrc: frames in a row that matched no packet)
   std::map<int64_t, std::shared_ptr<felgpu_meta>> m_metaByPts; // RPU mapping by packet pts
   // the RPU mappings by CRC of the packets not shown before the last flush:
   // frames decoded before it may still reach the display (the decoder's
@@ -1410,6 +1412,7 @@ void dvfp::Flush()
       m_staleMeta[c.second] = m->second;
   }
   m_crcByPts.clear();
+  m_missRun = 0;
   m_metaByPts.clear();
   m_noElPts.clear();
   m_lastJobPts = INT64_MIN;
@@ -1424,12 +1427,39 @@ int64_t dvfp::PtsForRpuCrc(uint32_t crc)
   // frames come in display order, the map is in pts order: the frame is
   // normally the first pending packet; earlier ones it skips were dropped
   size_t n = 0;
-  for (auto it = m_crcByPts.begin(); it != m_crcByPts.end() && n < CRC_SEARCH; ++it, n++)
+  auto it = m_crcByPts.begin();
+  for (; it != m_crcByPts.end() && n < CRC_SEARCH; ++it, n++)
   {
     if (it->second != crc)
       continue;
     const int64_t pts = it->first;
     m_crcByPts.erase(m_crcByPts.begin(), std::next(it));
+    m_missRun = 0;
+    return pts;
+  }
+  // (a single miss: a frame whose packet was dropped - a deeper packet of
+  // the same RPU, a still scene's, must not take the ones before it)
+  if (++m_missRun < 3)
+    return -1;
+  // none of the first ones: more packets than CRC_SEARCH ahead of the frame
+  // were never shown - a seek's preroll (the pictures before the target
+  // decoded, not displayed) of a UHD disc image resumed mid-film. Nothing was
+  // erased on a miss, so every later frame missed too, to the end (FEL lost,
+  // djnice/cinefuze#151): the rest searched, the packets before the match
+  // dropped
+  for (; it != m_crcByPts.end(); ++it, n++)
+  {
+    if (it->second != crc)
+      continue;
+    const int64_t pts = it->first;
+    m_crcByPts.erase(m_crcByPts.begin(), std::next(it));
+    m_missRun = 0;
+    if (m_deepMatchLogged < 5)
+    {
+      m_deepMatchLogged++;
+      LOGI("frame matched the packet %zu deep (pts %lld us): the %zu before it never shown, dropped", n,
+           (long long)pts, n);
+    }
     return pts;
   }
   return -1;
