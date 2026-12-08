@@ -1,0 +1,92 @@
+From cfd7cb0947036a883e1a17686b31555b0b0c78d2 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Mon, 7 Dec 2026 18:35:33 +0000
+Subject: [PATCH] audiotrack: a position ahead of the written samples again
+ rebased
+
+TimeGet takes the AudioTrack's position from the written samples for
+the delay. When the position was ahead it reset the positions and told
+no delay; on an Amlogic box the position counted on through a long
+pause (406 s ahead after a pause of 406 s) and kept that over the flush
+the resume caused: every later call came there, no delay was told, and
+the sound played ahead of the picture by the caching (~2 s) until the
+playback stopped.
+
+Ahead again after such a reset: the position is rebased by how far
+ahead it is (an offset kept until the next flush or start), the last
+good delay told.
+
+Message-Id: <20261207-audiotrack-rebase@djnice>
+---
+ modules/audio_output/audiotrack.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/modules/audio_output/audiotrack.c b/modules/audio_output/audiotrack.c
+index 8d77bf2bf5..09f30bc824 100644
+--- a/modules/audio_output/audiotrack.c
++++ b/modules/audio_output/audiotrack.c
+@@ -138,6 +138,9 @@ struct aout_sys_t {
+     bool b_passthrough;
+     bool b_native_rate; /* the source's rate, a direct output (AT_DEV_NATIVE) */
+     bool b_passthrough_delay; /* the IEC 61937 output's delay is reported */
++    vlc_tick_t i_pos_offset_us; /* the position's rebase, see TimeGet */
++    vlc_tick_t i_last_delay_us; /* the last delay TimeGet told */
++    bool b_pos_screwed; /* (TimeGet: the position was ahead once since the last good delay) */
+     bool b_truehd_raw; /* TrueHD as it is (ENCODING_DOLBY_TRUEHD), see StartTrueHdRaw */
+     bool b_truehd_synced; /* (the raw TrueHD: a major sync seen since the start / flush) */
+     bool b_truehd_started; /* (the raw TrueHD: an access unit played since the start / flush) */
+@@ -784,6 +787,8 @@ AudioTrack_Reset( JNIEnv *env, audio_output_t *p_aout )
+     AudioTrack_ResetPositions( env, p_aout );
+     AudioTrack_ResetPlaybackHeadPosition( env, p_aout );
+     p_sys->i_samples_written = 0;
++    p_sys->i_pos_offset_us = 0;
++    p_sys->b_pos_screwed = false;
+     p_sys->b_truehd_synced = false;
+     p_sys->b_truehd_started = false;
+     p_sys->i_truehd_written = 0;
+@@ -959,11 +964,14 @@ TimeGet( audio_output_t *p_aout, vlc_tick_t *restrict p_delay )
+ 
+     if( i_audiotrack_us > 0 )
+     {
++        i_audiotrack_us -= p_sys->i_pos_offset_us;
+         /* AudioTrack delay */
+         vlc_tick_t i_delay = FRAMES_TO_US( p_sys->i_samples_written )
+                         - i_audiotrack_us;
+         if( i_delay >= 0 )
+         {
++            p_sys->i_last_delay_us = i_delay;
++            p_sys->b_pos_screwed = false;
+             /* Circular buffer delay */
+             i_delay += BYTES_TO_US( p_sys->circular.i_write
+                                     - p_sys->circular.i_read );
+@@ -971,9 +979,27 @@ TimeGet( audio_output_t *p_aout, vlc_tick_t *restrict p_delay )
+             vlc_mutex_unlock( &p_sys->lock );
+             return 0;
+         }
++        else if( p_sys->b_pos_screwed )
++        {
++            /* Ahead again after the reset: a HAL whose position counted on
++             * through a long pause and keeps that count over a flush (an
++             * Amlogic box, 406 s ahead after a pause of 406 s). Every later
++             * call came here, no delay was told and the sound went ahead of
++             * the picture by the caching. The position rebased by how far
++             * ahead it is, the last good delay kept. */
++            p_sys->i_pos_offset_us += p_sys->i_last_delay_us - i_delay;
++            msg_Warn( p_aout, "timing screwed again: position rebased by %"PRId64" us",
++                      p_sys->i_last_delay_us - i_delay );
++            p_sys->b_pos_screwed = false;
++            *p_delay = p_sys->i_last_delay_us
++                     + BYTES_TO_US( p_sys->circular.i_write - p_sys->circular.i_read );
++            vlc_mutex_unlock( &p_sys->lock );
++            return 0;
++        }
+         else
+         {
+             msg_Warn( p_aout, "timing screwed, reset positions" );
++            p_sys->b_pos_screwed = true;
+             AudioTrack_ResetPositions( env, p_aout );
+         }
+     }
+-- 
+2.47.3
+

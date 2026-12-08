@@ -52,9 +52,8 @@
 #include <linux/amlogic/media/video_sink/video_keeper.h>
 #include <linux/amlogic/media/vicp/vicp.h>
 #include <linux/version.h>
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
+/* uvm dma-bufs (hardware decoded EL import): 5.4 GKI and 5.15 common_drivers */
 #include <linux/amlogic/meson_uvm_core.h>
-#endif
 
 #include "dvfel_uapi.h"
 #include "dvfel_compat.h"
@@ -204,11 +203,11 @@ MODULE_PARM_DESC(early_release, "give the upstream frame back right after (A): -
 #define VC_RENDER	"video_render.0"
 #define VC_MAP_ON	VC_NAME " " DRV_NAME " " VC_RENDER
 #define VC_MAP_OFF	"dveldec2 dvel"
-#ifdef DVFEL_KERNEL_54
+/*
+ * 2 on both kernels: this module is for Android, whose video composer this
+ * path serves (an Android 14 port with a 5.15 kernel, djnice/vlc-fel-android#9)
+ */
 static int vc_path = 2;
-#else
-static int vc_path;
-#endif
 module_param(vc_path, int, 0644);
 MODULE_PARM_DESC(vc_path, "route video_composer.0 through dvfel (vfm map " VC_MAP_ID "): 0 no, 1 always, 2 while a compositor is connected");
 
@@ -3298,7 +3297,9 @@ static void gpu_boost_set(bool on)
 	gpu_want = on;
 	schedule_work(&gpu_work);
 }
+#endif /* DVFEL_KERNEL_54: GPU boost */
 
+/* hardware decoded EL: the uvm dma-buf API of the 5.4 GKI and the 5.15 common_drivers */
 static long ioc_el_probe(struct dvfel_dev *d, void __user *arg)
 {
 	struct dvfel_el_probe r;
@@ -3364,6 +3365,12 @@ static long ioc_el_import(struct dvfel_dev *d, void __user *arg)
 		return -ENOENT;
 	}
 	if (!frame_supported(vf) || vf->compWidth < r.width || vf->compHeight < r.height) {
+#ifndef DVFEL_KERNEL_54
+		/* e.g. a Codec2 decoder's 8 bit double write frames (5.15 ports) */
+		pr_info_ratelimited(DRV_NAME ": EL import refused: type 0x%x bitdepth 0x%x comp %ux%u vf %ux%u req %ux%u\n",
+				    vf->type, vf->bitdepth, vf->compWidth, vf->compHeight, vf->width, vf->height,
+				    r.width, r.height);
+#endif
 		ret = -EPROTO;
 		goto out_vf;
 	}
@@ -3401,7 +3408,6 @@ out_vf:
 		return ret;
 	return copy_to_user(arg, &r, sizeof(r)) ? -EFAULT : 0;
 }
-#endif
 
 static long dvfel_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
@@ -3419,12 +3425,10 @@ static long dvfel_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return ioc_wait_job(d, f, p, true);
 	case DVFEL_IOC_JOB_DONE:
 		return ioc_job_done(d, f, p);
-#ifdef DVFEL_KERNEL_54
 	case DVFEL_IOC_EL_PROBE:
 		return ioc_el_probe(d, p);
 	case DVFEL_IOC_EL_IMPORT:
 		return ioc_el_import(d, p);
-#endif
 	case DVFEL_IOC_SET_LEAD: {
 		__u32 us;
 		unsigned long flags;

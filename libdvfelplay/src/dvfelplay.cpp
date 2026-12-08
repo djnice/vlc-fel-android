@@ -92,7 +92,7 @@
 #define DRM_FORMAT_ABGR2101010 0x30334241 /* 'AB30' */
 #endif
 
-#define DVFP_VERSION "2026.12.07.1"
+#define DVFP_VERSION "2026.12.08.1"
 
 namespace
 {
@@ -115,8 +115,10 @@ constexpr int EL_POOL = 12;
 
 // hardware EL decoder: renders into an AImageReader (at most 2 images, the
 // decoder allows 12 output buffers in all); the dma-buf of each image
-// carries the decoder frame
-constexpr const char* HW_EL_CODEC = "OMX.amlogic.hevc.decoder.awesome2";
+// carries the decoder frame. The first decoder of the list that the system
+// has is used: OMX (Dune HD firmwares, Android 11), then Codec2 (Android 14
+// firmwares, djnice/vlc-fel-android#9)
+constexpr const char* HW_EL_CODECS[] = {"OMX.amlogic.hevc.decoder.awesome2", "c2.amlogic.hevc.decoder"};
 constexpr int HW_EL_IMAGES = 2;
 // SC2 (S905X4): the Dolby Vision core composes. Each EL picture goes to the
 // kernel and its image back to the reader at once, with a release fence: the
@@ -1588,6 +1590,7 @@ bool dvfp::StartElDecoder()
 {
   m_elDev = open(DVFEL_DEV, O_RDWR | O_CLOEXEC);
   ANativeWindow* window = nullptr;
+  const char* elName = "(none of the list)";
   bool ok = m_api.Load() && m_elDev >= 0;
   if (ok)
     ok = m_api.newWithUsage(m_elWidth, m_elHeight, AIMAGE_FORMAT_PRIVATE_, AHB_USAGE_GPU_SAMPLED_IMAGE,
@@ -1595,7 +1598,15 @@ bool dvfp::StartElDecoder()
          AImageReader_getWindow(m_reader, &window) == AMEDIA_OK;
   if (ok)
   {
-    m_elCodec = AMediaCodec_createCodecByName(HW_EL_CODEC);
+    for (const char* name : HW_EL_CODECS)
+    {
+      m_elCodec = AMediaCodec_createCodecByName(name);
+      if (m_elCodec)
+      {
+        elName = name;
+        break;
+      }
+    }
     AMediaFormat* fmt = AMediaFormat_new();
     AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, "video/hevc");
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, m_elWidth);
@@ -1606,7 +1617,7 @@ bool dvfp::StartElDecoder()
   }
   if (!ok)
   {
-    LOGE("cannot start the hardware EL decoder %s", HW_EL_CODEC);
+    LOGE("cannot start the hardware EL decoder %s", elName);
     if (m_elCodec)
       AMediaCodec_delete(m_elCodec);
     if (m_reader)
@@ -1618,7 +1629,7 @@ bool dvfp::StartElDecoder()
     m_elDev = -1;
     return false;
   }
-  LOGI("hardware EL decoder %s started (%dx%d)", HW_EL_CODEC, m_elWidth, m_elHeight);
+  LOGI("hardware EL decoder %s started (%dx%d)", elName, m_elWidth, m_elHeight);
   return true;
 }
 

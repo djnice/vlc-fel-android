@@ -1,0 +1,140 @@
+From 26b886044d99fa31ee2354fd067a929a5cf6cb1b Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Thu, 3 Dec 2026 08:21:04 +0000
+Subject: [PATCH] mlp: --truehd-ac3-core, a Blu-ray TrueHD track's AC-3 core
+ passed on
+
+A Blu-ray TrueHD track (stream type 0x83) carries an AC-3 core on its
+PID; the mlp packetizer dropped those frames ("Just ignore (E)AC3").
+An output that takes AC-3 but not TrueHD - an optical one, an AV
+receiver without MAT - got the TrueHD decoded to stereo PCM, where the
+Dune's own player sends the core as Dolby Digital 5.1.
+
+--truehd-ac3-core: the packetizer gives the AC-3 frames out as A52 (its
+rate, channels and 1536 samples from their headers) and drops the MLP
+ones, for a TrueHD the TS demux marked as a Blu-ray's (fmt i_profile 1
+for stream type 0x83 with the HDMV registration). Off, the default,
+and for a Matroska TrueHD (no core): nothing changes.
+
+Message-Id: <20261203-truehd-ac3-core@djnice>
+---
+ modules/demux/mpeg/ts_psi.c |  3 ++
+ modules/packetizer/mlp.c    | 65 ++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 67 insertions(+), 1 deletion(-)
+
+diff --git a/modules/demux/mpeg/ts_psi.c b/modules/demux/mpeg/ts_psi.c
+index bcef57ce4f..f646492cb9 100644
+--- a/modules/demux/mpeg/ts_psi.c
++++ b/modules/demux/mpeg/ts_psi.c
+@@ -1270,6 +1270,9 @@ static bool PMTSetupEsHDMV( demux_t *p_demux, ts_es_t *p_es,
+ 
+     case 0x83: /* TrueHD AC3 */
+         es_format_Change( p_fmt, AUDIO_ES, VLC_CODEC_TRUEHD );
++        /* a Blu-ray's TrueHD carries an AC-3 core on its PID (the mlp
++         * packetizer's --truehd-ac3-core); a Matroska one has none */
++        p_fmt->i_profile = 1;
+         break;
+ 
+     case 0x84: /* E-AC3 */
+diff --git a/modules/packetizer/mlp.c b/modules/packetizer/mlp.c
+index 8b1f6532a3..4a6a825121 100644
+--- a/modules/packetizer/mlp.c
++++ b/modules/packetizer/mlp.c
+@@ -49,6 +49,11 @@ vlc_module_begin ()
+     set_subcategory( SUBCAT_SOUT_PACKETIZER )
+     set_description( N_("MLP/TrueHD parser") )
+     set_capability( "packetizer", 50 )
++    add_bool( "truehd-ac3-core", false,
++              N_("TrueHD: its AC-3 core"),
++              N_("A Blu-ray TrueHD track gives its AC-3 core (as AC-3), "
++                 "not its TrueHD frames: for an output that takes AC-3 "
++                 "but not TrueHD."), true )
+     set_callbacks( Open, Close )
+ vlc_module_end ()
+ 
+@@ -90,6 +95,9 @@ struct decoder_sys_t
+ 
+     bool         b_mlp;
+     mlp_header_t mlp;
++
++    /* --truehd-ac3-core: the AC-3 frames out (as A52), the MLP ones dropped */
++    bool         b_core;
+ };
+ 
+ #define MLP_MAX_SUBSTREAMS (16)
+@@ -411,6 +419,54 @@ static block_t *Packetize( decoder_t *p_dec, block_t **pp_block )
+             block_GetBytes( &p_sys->bytestream,
+                             p_out_buffer->p_buffer, p_out_buffer->i_buffer );
+ 
++            /* the AC-3 core: out as A52 (--truehd-ac3-core); the MLP
++             * frames dropped */
++            if( p_sys->b_core )
++            {
++                vlc_a52_header_t a52;
++                if( SyncInfoDolby( p_out_buffer->p_buffer ) <= 0 ||
++                    vlc_a52_header_Parse( &a52, p_out_buffer->p_buffer,
++                                          p_out_buffer->i_buffer ) != VLC_SUCCESS ||
++                    a52.b_eac3 || a52.i_rate == 0 )
++                {
++                    block_Release( p_out_buffer );
++                    p_sys->i_state = STATE_NOSYNC;
++                    break;
++                }
++                if( p_dec->fmt_out.audio.i_rate != a52.i_rate )
++                {
++                    msg_Info( p_dec, "TrueHD's AC-3 core: channels: %u samplerate: %u",
++                              a52.i_channels, a52.i_rate );
++                    const vlc_tick_t i_end_date = date_Get( &p_sys->end_date );
++                    date_Init( &p_sys->end_date, a52.i_rate, 1 );
++                    date_Set( &p_sys->end_date, i_end_date );
++                }
++                p_dec->fmt_out.audio.i_rate     = a52.i_rate;
++                p_dec->fmt_out.audio.i_channels = a52.i_channels;
++                p_dec->fmt_out.audio.i_physical_channels = a52.i_channels_conf;
++                p_dec->fmt_out.audio.i_chan_mode = a52.i_chan_mode;
++                p_dec->fmt_out.audio.i_bytes_per_frame = a52.i_size;
++                p_dec->fmt_out.audio.i_frame_length = a52.i_samples;
++                p_dec->fmt_out.i_bitrate = a52.i_bitrate;
++
++                p_out_buffer->i_pts = p_out_buffer->i_dts = date_Get( &p_sys->end_date );
++                p_out_buffer->i_nb_samples = a52.i_samples;
++                p_out_buffer->i_length =
++                    date_Increment( &p_sys->end_date, a52.i_samples ) - p_out_buffer->i_pts;
++
++                if( p_sys->i_pts == p_sys->bytestream.p_block->i_pts )
++                    p_sys->i_pts = p_sys->bytestream.p_block->i_pts = VLC_TICK_INVALID;
++                if( p_sys->b_discontinuity )
++                {
++                    p_out_buffer->i_flags |= BLOCK_FLAG_DISCONTINUITY;
++                    p_sys->b_discontinuity = false;
++                }
++                if( pp_block )
++                    *pp_block = block_BytestreamPop( &p_sys->bytestream );
++                p_sys->i_state = STATE_NOSYNC;
++                return p_out_buffer;
++            }
++
+             /* Just ignore (E)AC3 frames */
+             if( SyncInfoDolby( p_out_buffer->p_buffer ) > 0 )
+             {
+@@ -494,9 +550,16 @@ static int Open( vlc_object_t *p_this )
+     p_sys->b_mlp = false;
+     p_sys->b_discontinuity = false;
+ 
++    /* a Blu-ray TrueHD's AC-3 core instead of it (--truehd-ac3-core) */
++    p_sys->b_core = p_dec->fmt_in.i_codec == VLC_CODEC_TRUEHD &&
++                    p_dec->fmt_in.i_profile == 1 &&
++                    var_InheritBool( p_dec, "truehd-ac3-core" );
++
+     /* Set output properties (Passthrough only) */
+-    p_dec->fmt_out.i_codec = p_dec->fmt_in.i_codec;
++    p_dec->fmt_out.i_codec = p_sys->b_core ? VLC_CODEC_A52 : p_dec->fmt_in.i_codec;
+     p_dec->fmt_out.audio.i_rate = 0;
++    if( p_sys->b_core )
++        msg_Info( p_dec, "TrueHD: its AC-3 core passed on" );
+ 
+     /* Set callback */
+     p_dec->pf_packetize = Packetize;
+-- 
+2.47.3
+

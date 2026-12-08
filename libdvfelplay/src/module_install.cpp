@@ -200,6 +200,18 @@ bool FirmwareModule()
   return !IsSc2() && access(FW_PLUGIN, F_OK) == 0;
 }
 
+/*
+ * The bundled modules are built for the Dune HD kernels, and the installer
+ * needs the Dune HD firmware's boot hook (R24 on: /system/dunehd, R22:
+ * /system/xbin/dunehd). Another firmware (an Android 14 port with a 5.15
+ * kernel, djnice/vlc-fel-android#9) loads a dvfel module built for its own
+ * kernel: that one is used as it is, and nothing is offered there.
+ */
+bool DuneFirmware()
+{
+  return access("/system/dunehd", F_OK) == 0 || access("/system/xbin/dunehd", F_OK) == 0;
+}
+
 // the bundled module or a newer one (the firmware's: any) is loaded and usable
 bool Ready()
 {
@@ -208,7 +220,7 @@ bool Ready()
     return false;
   // versions are dates (YYYY.MM.DD[.n]): compare as strings; the library
   // checks its own minimum (dvfp_available)
-  return FirmwareModule() || loaded >= std::string(BundledVersion());
+  return FirmwareModule() || !DuneFirmware() || loaded >= std::string(BundledVersion());
 }
 
 // the app's private directory: /data/data/<package>/files
@@ -260,6 +272,17 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
                           "but none is usable: not installed here");
     SetMsg(msg, msg_size, "the kernel module of the firmware (plugin S928X DV FEL) is not loaded");
     return DVFP_MODULE_FAILED;
+  }
+  if (!DuneFirmware())
+  {
+    if (!fw_logged)
+    {
+      Log(ANDROID_LOG_INFO, "not a Dune HD firmware: no dvfel module loaded, and the bundled one "
+                            "is for the Dune HD kernels: not installed");
+      fw_logged = true;
+    }
+    SetMsg(msg, msg_size, "not a Dune HD firmware: the bundled kernel module is not installed");
+    return DVFP_MODULE_DECLINED;
   }
   size_t koSize = 0;
   const unsigned char* koData = BundledKo(koSize);

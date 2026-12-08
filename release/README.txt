@@ -172,6 +172,15 @@ TUDNIVALÓK
 
 VÁLTOZÁSOK
 ----------
+0.2.25-poc (libdvfelplay 2026.12.08.1 a 2026.12.06.1-es S928X-modullal, 0068–0070-es VLC-javítás; az S905X4-es
+          modulok, a libmvc3dplay és az app-javítások változatlanok) – S928X: a 2026.12.06.1-es modul (mint a
+          2026.12.06.1-0.2.24-es Dune HD pluginben): nincs ~40 másodpercenkénti rándulás a 261128-as firmware-en;
+          R22/R24-en az első FEL-filmnél telepíti (root-kérdés), r25-ön a firmware pluginje adja. Ugrás,
+          fejezetváltás vagy film közepéről indítás után sem vész el a FEL a lejátszás végéig (a libdvfelplay
+          mélyebben keresi az EL-csomagot). Más S928X-es Android firmware-ek (#9): a modul 5.15-ös kernelre is
+          fordul EL-importtal, a libdvfelplay az OMX vagy a Codec2 EL-dekódert használja, és nem Dune HD
+          firmware-en a firmware által betöltött modullal megy, telepítést és root-kérdést nem kínál. Hosszú
+          szünet után a hang nem fut a kép előtt (0070). A 0068 és 0069 alapból kikapcsolt opciót ad.
 0.2.22-poc (libdvfelplay 2026.11.17.1, 0035–0058-as VLC- és 0002-es libvlcjni-javítás; a kernelmodulok, a
           libmvc3dplay és az app-javítások változatlanok) – S928X-en ~22%-kal gyorsabb FEL-kompozíció, bitre
           ugyanazzal a képpel: a GPU a képpuffereket RGB10_A2-ként olvassa, az EL külön kicsomagolása elmaradt
@@ -501,6 +510,15 @@ NOTES
 
 CHANGES
 -------
+0.2.25-poc (libdvfelplay 2026.12.08.1 with the S928X module 2026.12.06.1, VLC patches 0068–0070; the S905X4
+          modules, libmvc3dplay and the app patches unchanged) - S928X: the module 2026.12.06.1 (as in the Dune HD
+          plugin 2026.12.06.1-0.2.24): no hitch about every 40 s on firmware 261128; on R22/R24 installed at the
+          first FEL film (root question), on r25 the firmware's plugin provides it. FEL is no longer lost for the
+          rest of the playback after a seek, a chapter skip or a start in the middle (libdvfelplay searches the EL
+          packets deeper). Other S928X Android firmwares (#9): the module builds for a 5.15 kernel with the EL
+          import, libdvfelplay takes the OMX or the Codec2 EL decoder, and on a firmware that is not Dune HD's it
+          uses the module the firmware loaded and offers no installation or root question. The sound no longer
+          runs ahead of the picture after a long pause (0070). 0068 and 0069 add options that are off by default.
 0.2.22-poc (libdvfelplay 2026.11.17.1, VLC patches 0035–0058, libvlcjni patch 0002; the kernel modules,
           libmvc3dplay and the app patches unchanged) - S928X: FEL composition ~22% faster, the same picture bit
           for bit: the GPU reads the frame buffers as RGB10_A2, the separate EL unpack passes are gone (4K P7 FEL:

@@ -1,0 +1,137 @@
+From 487415677cc02e537ae29b665045178e51b1d4bf Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Thu, 3 Dec 2026 07:38:05 +0000
+Subject: [PATCH] dvdnav: --dvdnav-menu-codec, the menus' decoders of their own
+
+A DVD's menu is a still picture: a hardware decoder behind MediaCodec
+holds that one picture back (it waits for the next), the menu stays
+black - so a player that shows the menus decoded the whole disc in
+software. The Dune's own player (libVLC too) decodes the menus in
+software and its titles with MediaCodec: the decoders are made anew at
+each domain change, the tracks being.
+
+--dvdnav-menu-codec <decoders> (as --codec): the input's "codec" set to
+it at a domain change into a menu (the first play, the video manager's
+or a title set's menu), set back to what it was at the start (the
+player's own, its option or empty) at one into a title. Empty, the
+default: nothing changes.
+
+Message-Id: <20261203-dvd-menu-codec@djnice>
+---
+ modules/access/dvdnav.c | 58 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+diff --git a/modules/access/dvdnav.c b/modules/access/dvdnav.c
+index 7bb47383f6..84ef8c954e 100644
+--- a/modules/access/dvdnav.c
++++ b/modules/access/dvdnav.c
+@@ -103,6 +103,10 @@ vlc_module_begin ()
+         ANGLE_LONGTEXT, false )
+     add_bool( "dvdnav-menu", true,
+         MENU_TEXT, MENU_LONGTEXT, false )
++    add_string( "dvdnav-menu-codec", NULL,
++        N_("Decoders in the menus"),
++        N_("The decoders (as --codec) while the disc is in one of its menus; "
++           "its titles get the player's own again. Empty: the same for both."), true )
+     set_capability( "access_demux", 5 )
+     add_shortcut( "dvd", "dvdnav", "file" )
+     set_callbacks( AccessDemuxOpen, Close )
+@@ -173,6 +177,12 @@ struct demux_sys_t
+     vlc_tick_t  i_pgc_length;
+     int         i_vobu_index;
+     int         i_vobu_flush;
++
++    /* --dvdnav-menu-codec: the menus' decoders, the titles' (the input's
++     * "codec" at the start), the one set (-1: none yet, 1: a menu's) */
++    char       *psz_menu_codec;
++    char       *psz_title_codec;
++    int         i_codec_menu;
+ };
+ 
+ static int Control( demux_t *, int, va_list );
+@@ -181,6 +191,7 @@ static int DemuxBlock( demux_t *, const uint8_t *, int );
+ static void DemuxForceStill( demux_t * );
+ 
+ static void DemuxTitles( demux_t * );
++static void DemuxSetCodec( demux_t * );
+ static void ESSubtitleUpdate( demux_t * );
+ static void ButtonUpdate( demux_t *, bool );
+ 
+@@ -316,6 +327,24 @@ static int CommonOpen( vlc_object_t *p_this,
+     var_Create( p_demux->p_input, "menu-palette", VLC_VAR_ADDRESS );
+     var_Create( p_demux->p_input, "highlight", VLC_VAR_BOOL );
+ 
++    /* the menus' decoders: the input's "codec" switched at each domain
++     * change (the decoders are made anew there: the tracks are) */
++    p_sys->psz_menu_codec = var_InheritString( p_demux, "dvdnav-menu-codec" );
++    if( p_sys->psz_menu_codec && !*p_sys->psz_menu_codec )
++    {
++        free( p_sys->psz_menu_codec );
++        p_sys->psz_menu_codec = NULL;
++    }
++    p_sys->psz_title_codec = NULL;
++    p_sys->i_codec_menu = -1;
++    if( p_sys->psz_menu_codec )
++    {
++        var_Create( p_demux->p_input, "codec", VLC_VAR_STRING | VLC_VAR_DOINHERIT );
++        p_sys->psz_title_codec = var_GetString( p_demux->p_input, "codec" );
++        msg_Dbg( p_demux, "menus' decoders \"%s\", titles' \"%s\"", p_sys->psz_menu_codec,
++                 p_sys->psz_title_codec ? p_sys->psz_title_codec : "" );
++    }
++
+     /* catch vout creation event */
+     var_AddCallback( p_demux->p_input, "intf-event", EventIntf, p_demux );
+ 
+@@ -542,6 +571,14 @@ static void Close( vlc_object_t *p_this )
+     var_Destroy( p_demux->p_input, "color" );
+     var_Destroy( p_demux->p_input, "menu-palette" );
+ 
++    if( p_sys->psz_menu_codec )
++    {
++        var_SetString( p_demux->p_input, "codec", p_sys->psz_title_codec ? p_sys->psz_title_codec : "" );
++        var_Destroy( p_demux->p_input, "codec" );
++    }
++    free( p_sys->psz_menu_codec );
++    free( p_sys->psz_title_codec );
++
+     for( int i = 0; i < PS_TK_COUNT; i++ )
+     {
+         ps_track_t *tk = &p_sys->tk[i];
+@@ -998,6 +1035,9 @@ static int Demux( demux_t *p_demux )
+             tk->b_configured = false;
+         }
+ 
++        /* the tracks made anew from here: the domain's decoders */
++        DemuxSetCodec( p_demux );
++
+         uint32_t i_width, i_height;
+         if( dvdnav_get_video_resolution( p_sys->dvdnav,
+                                          &i_width, &i_height ) )
+@@ -1203,6 +1243,24 @@ static char *DemuxGetLanguageCode( demux_t *p_demux, const char *psz_var )
+     return strdup(LANGUAGE_DEFAULT);
+ }
+ 
++/*****************************************************************************
++ * DemuxSetCodec: the decoders of the domain the disc is in (--dvdnav-menu-codec)
++ *****************************************************************************/
++static void DemuxSetCodec( demux_t *p_demux )
++{
++    demux_sys_t *p_sys = p_demux->p_sys;
++    if( !p_sys->psz_menu_codec )
++        return;
++    int menu = !dvdnav_is_domain_vts( p_sys->dvdnav );
++    if( menu == p_sys->i_codec_menu )
++        return;
++    p_sys->i_codec_menu = menu;
++    const char *c = menu ? p_sys->psz_menu_codec
++                         : ( p_sys->psz_title_codec ? p_sys->psz_title_codec : "" );
++    var_SetString( p_demux->p_input, "codec", c );
++    msg_Dbg( p_demux, "%s: decoders \"%s\"", menu ? "a menu" : "a title", c );
++}
++
+ static void DemuxTitles( demux_t *p_demux )
+ {
+     demux_sys_t *p_sys = p_demux->p_sys;
+-- 
+2.47.3
+

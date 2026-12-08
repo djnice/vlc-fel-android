@@ -102,6 +102,9 @@ DVFP_EXPORT const char* dvfp_module_version(char* buf, size_t size);
  * the outcome for the user. A firmware that brings the module itself (Dune HD
  * r25 on, plugin s928x_dvfel) keeps its own: its module, of any version, is
  * READY, and nothing is installed there (FAILED when it is not loaded).
+ * Not a Dune HD firmware: a loaded module of any version is READY (one built
+ * for that kernel), and without one nothing is offered (DECLINED, no root
+ * question).
  * Optional symbol.
  */
 enum dvfp_module_status
