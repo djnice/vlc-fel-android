@@ -212,9 +212,22 @@ bool DuneFirmware()
   return access("/system/dunehd", F_OK) == 0 || access("/system/xbin/dunehd", F_OK) == 0;
 }
 
+// a Zidoo firmware (Z9X 8K) with its own module (aml_dvfel, no version file):
+// used as it is, without root
+bool ZidooModule()
+{
+#if DVFP_ZIDOO
+  return access("/sys/module/aml_dvfel", F_OK) == 0 && access(DVFEL_DEV, R_OK | W_OK) == 0;
+#else
+  return false; // a build without the Zidoo branch (the Dune HD plugin)
+#endif
+}
+
 // the bundled module or a newer one (the firmware's: any) is loaded and usable
 bool Ready()
 {
+  if (ZidooModule())
+    return true;
   const std::string loaded = ReadLine("/sys/module/dvfel/version");
   if (loaded.empty() || access(DVFEL_DEV, R_OK | W_OK) != 0)
     return false;
@@ -257,7 +270,12 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
   SetMsg(msg, msg_size, "");
   if (Ready())
   {
-    if (FirmwareModule() && !fw_logged)
+    if (ZidooModule() && !fw_logged)
+    {
+      Log(ANDROID_LOG_INFO, "the Zidoo firmware's kernel module (aml_dvfel): nothing to install");
+      fw_logged = true;
+    }
+    else if (FirmwareModule() && !fw_logged)
     {
       const std::string loaded = ReadLine("/sys/module/dvfel/version");
       Log(ANDROID_LOG_INFO, "kernel module %s of the firmware (plugin s928x_dvfel)%s",

@@ -41,8 +41,68 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdarg.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+
 #define TAG "dvfp_test"
-#define LOG(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOG(...) test_log(TAG, __VA_ARGS__)
+
+/*
+ * debug.dvfp.test.log ip:port: the log lines (the library's too) also as UDP
+ * datagrams there (a box whose logcat the tester cannot read)
+ */
+static int g_udp = -1;
+static struct sockaddr_in g_udp_to;
+
+static void udp_init(void)
+{
+  char v[PROP_VALUE_MAX] = {0};
+  if (__system_property_get("debug.dvfp.test.log", v) <= 0)
+    return;
+  char* colon = strchr(v, ':');
+  if (!colon)
+    return;
+  *colon = 0;
+  memset(&g_udp_to, 0, sizeof(g_udp_to));
+  g_udp_to.sin_family = AF_INET;
+  g_udp_to.sin_port = htons((uint16_t)atoi(colon + 1));
+  if (inet_pton(AF_INET, v, &g_udp_to.sin_addr) == 1)
+    g_udp = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+}
+
+static void udp_send(const char* tag, const char* msg)
+{
+  if (g_udp < 0)
+    return;
+  char line[640];
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  const int n = snprintf(line, sizeof(line), "%5ld.%03ld %s: %s\n", (long)ts.tv_sec, ts.tv_nsec / 1000000, tag, msg);
+  sendto(g_udp, line, n > 0 && n < (int)sizeof(line) ? (size_t)n : sizeof(line) - 1, 0,
+         (const struct sockaddr*)&g_udp_to, sizeof(g_udp_to));
+}
+
+__attribute__((format(printf, 2, 3))) static void test_log(const char* tag, const char* fmt, ...)
+{
+  char msg[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  __android_log_write(ANDROID_LOG_INFO, tag, msg);
+  udp_send(tag, msg);
+}
+
+static void lib_log(void* opaque, int level, const char* msg)
+{
+  (void)opaque;
+  static const int prio[] = {ANDROID_LOG_DEBUG, ANDROID_LOG_INFO, ANDROID_LOG_WARN, ANDROID_LOG_ERROR};
+  __android_log_write(prio[level < 0 ? 0 : level > 3 ? 3 : level], "dvfelplay", msg);
+  udp_send("dvfelplay", msg);
+}
 
 struct au
 {
@@ -137,6 +197,31 @@ static int read_au(FILE* f, struct au* a)
   return a->data && fread(a->data, 1, a->size, f) == a->size;
 }
 
+/* a seek: decoder flush, or (restart) stop, dvfp_flush, configure, start */
+static void seek_flush(AMediaCodec* codec, AMediaFormat* fmt, dvfp* d, struct out_ctx* o, pthread_t* ot,
+                       int restart)
+{
+  if (restart)
+  {
+    o->stop = 1;
+    pthread_join(*ot, NULL);
+    AMediaCodec_stop(codec);
+    dvfp_flush(d);
+    if (AMediaCodec_configure(codec, fmt, g.window, NULL, 0) != AMEDIA_OK || AMediaCodec_start(codec) != AMEDIA_OK)
+      LOG("decoder restart failed");
+    o->stop = 0;
+    pthread_create(ot, NULL, out_thread, o);
+  }
+  else
+  {
+    AMediaCodec_flush(codec);
+    dvfp_flush(d);
+  }
+  pthread_mutex_lock(&o->lock);
+  o->base_ns = 0;
+  pthread_mutex_unlock(&o->lock);
+}
+
 /* the VPS/SPS/PPS in front of a key frame (Annex-B), for csd-0 */
 static size_t param_sets(const struct au* a)
 {
@@ -156,8 +241,110 @@ static size_t param_sets(const struct au* a)
   return 0;
 }
 
+/*
+ * http://host:port/name: fetched (HTTP/1.0, Content-Length) into the app's
+ * own directory as test.au, unless a file of that size is there already;
+ * 0 on success
+ */
+static int fetch(const char* url, const char* dst)
+{
+  char host[64] = {0};
+  int port = 80;
+  const char* p = url + 7;
+  const char* slash = strchr(p, '/');
+  const char* colon = strchr(p, ':');
+  if (!slash)
+    return -1;
+  if (colon && colon < slash)
+  {
+    snprintf(host, sizeof(host), "%.*s", (int)(colon - p), p);
+    port = atoi(colon + 1);
+  }
+  else
+  {
+    snprintf(host, sizeof(host), "%.*s", (int)(slash - p), p);
+  }
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+  if (inet_pton(AF_INET, host, &a.sin_addr) != 1)
+    return -1;
+  int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (s < 0 || connect(s, (struct sockaddr*)&a, sizeof(a)) < 0)
+  {
+    if (s >= 0)
+      close(s);
+    return -1;
+  }
+  char req[512];
+  const int n = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", slash, host);
+  if (write(s, req, (size_t)n) != n)
+  {
+    close(s);
+    return -1;
+  }
+  /* the header up to the empty line, one byte at a time (small) */
+  char hdr[2048];
+  size_t h = 0;
+  while (h + 1 < sizeof(hdr) && read(s, hdr + h, 1) == 1)
+  {
+    h++;
+    if (h >= 4 && !memcmp(hdr + h - 4, "\r\n\r\n", 4))
+      break;
+  }
+  hdr[h] = 0;
+  const char* cl = strstr(hdr, "Content-Length:");
+  const long long len = cl ? atoll(cl + 15) : -1;
+  struct stat st;
+  if (len > 0 && stat(dst, &st) == 0 && st.st_size == len)
+  {
+    close(s);
+    LOG("%s: %lld bytes there already", dst, len);
+    return 0;
+  }
+  char tmp[600];
+  snprintf(tmp, sizeof(tmp), "%s.part", dst);
+  FILE* out = fopen(tmp, "wb");
+  long long got = 0;
+  static char buf[1 << 16];
+  ssize_t r;
+  while (out && (r = read(s, buf, sizeof(buf))) > 0)
+  {
+    fwrite(buf, 1, (size_t)r, out);
+    got += r;
+  }
+  close(s);
+  if (!out)
+    return -1;
+  fclose(out);
+  if (len >= 0 && got != len)
+  {
+    LOG("%s: %lld of %lld bytes", url, got, len);
+    return -1;
+  }
+  LOG("%s: %lld bytes fetched", url, got);
+  return rename(tmp, dst);
+}
+
 static void play(void)
 {
+  udp_init();
+  if (g_udp >= 0)
+    dvfp_set_log(lib_log, NULL);
+  /* debug.dvfp.test.file: another file, or http://... fetched into the app's directory */
+  char file[PROP_VALUE_MAX] = {0};
+  if (__system_property_get("debug.dvfp.test.file", file) > 0)
+  {
+    if (!strncmp(file, "http://", 7))
+    {
+      char dst[512];
+      snprintf(dst, sizeof(dst), "%s", g.path);
+      if (fetch(file, dst) != 0)
+        LOG("cannot fetch %s", file);
+    }
+    else
+    {
+      snprintf(g.path, sizeof(g.path), "%s", file);
+    }
+  }
   FILE* f = fopen(g.path, "rb");
   if (!f)
   {
@@ -228,7 +415,7 @@ static void play(void)
     fclose(f);
     return;
   }
-  AMediaFormat_delete(fmt);
+  /* kept for restarts (debug.dvfp.test.restart) */
   /* API 28 */
   media_status_t (*get_name)(AMediaCodec*, char**) =
       (media_status_t(*)(AMediaCodec*, char**))dlsym(RTLD_DEFAULT, "AMediaCodec_getName");
@@ -245,6 +432,12 @@ static void play(void)
   pthread_mutex_init(&o.lock, NULL);
   pthread_t ot;
   pthread_create(&ot, NULL, out_thread, &o);
+  /*
+   * debug.dvfp.test.restart 1: a seek stops the decoder, flushes dvfelplay
+   * and configures and starts the decoder again (a new decoder, as a seek
+   * needs it with the Zidoo kernel module), instead of a decoder flush
+   */
+  const int restart = prop_int("debug.dvfp.test.restart", 0);
 
   uint64_t queued = 0;
   int have = 1;
@@ -256,13 +449,9 @@ static void play(void)
       /* a seek back to the start */
       fseek(f, data_start, SEEK_SET);
       have = read_au(f, &a);
-      AMediaCodec_flush(codec);
-      dvfp_flush(d);
-      pthread_mutex_lock(&o.lock);
-      o.base_ns = 0;
-      pthread_mutex_unlock(&o.lock);
+      seek_flush(codec, fmt, d, &o, &ot, restart);
       next_seek = a.pts + 10000000LL;
-      LOG("loop %d: flush, from the start", loop + 1);
+      LOG("loop %d: %s, from the start", loop + 1, restart ? "decoder restart" : "flush");
     }
     for (; have && !g.stop; have = read_au(f, &a))
     {
@@ -274,13 +463,9 @@ static void play(void)
           ;
         if (!have)
           break;
-        AMediaCodec_flush(codec);
-        dvfp_flush(d);
-        pthread_mutex_lock(&o.lock);
-        o.base_ns = 0;
-        pthread_mutex_unlock(&o.lock);
+        seek_flush(codec, fmt, d, &o, &ot, restart);
         next_seek = a.pts + 10000000LL;
-        LOG("seek: flush, on at %.3f s", (a.pts - first_pts) / 1e6);
+        LOG("seek: %s, on at %.3f s", restart ? "decoder restart" : "flush", (a.pts - first_pts) / 1e6);
       }
       const uint8_t* p = a.data;
       size_t n = a.size;
@@ -330,6 +515,7 @@ static void play(void)
       (unsigned long long)s.no_crc_match, (unsigned long long)s.stale, s.gpu_ms_avg, s.gpu_ms_max);
   AMediaCodec_stop(codec);
   AMediaCodec_delete(codec);
+  AMediaFormat_delete(fmt);
   dvfp_close(d);
   free(a.data);
   fclose(f);

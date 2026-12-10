@@ -11,6 +11,10 @@ if(NOT LIBDOVI_DIR)
 endif()
 
 add_library(dvfelplay SHARED src/dvfelplay.cpp src/felgpu.c src/module_install.cpp src/hdr10plus.cpp)
+# the Zidoo firmwares' FEL kernel module (aml_dvfel) as well: the players' builds;
+# OFF for a build that goes to one firmware only (the Dune HD plugin)
+option(DVFP_ZIDOO "support the Zidoo firmwares' aml_dvfel module" ON)
+target_compile_definitions(dvfelplay PRIVATE DVFP_ZIDOO=$<BOOL:${DVFP_ZIDOO}>)
 # the dvfel kernel module to bundle (dvfp_module_install)
 set(DVFEL_KO "" CACHE FILEPATH "dvfel.ko to embed")
 if(DVFEL_KO)
