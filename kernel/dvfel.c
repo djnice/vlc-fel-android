@@ -800,7 +800,18 @@ static int due_debug;
 module_param(due_debug, int, 0644);
 MODULE_PARM_DESC(due_debug, "log the due chain's decisions (a take off the chain, a new chain)");
 
+#ifdef DVFEL_KERNEL_54
 int is_in_vsync_isr(void);
+#define dvfel_in_vsync_isr()	is_in_vsync_isr()
+#else
+/*
+ * 5.15 common_drivers: is_in_vsync_isr(u8 cur_cpuid), true only on the CPU
+ * running the vsync ISR (without the argument vsyncs were never counted;
+ * serg7461, djnice/vlc-fel-android#9)
+ */
+int is_in_vsync_isr(u8 cur_cpuid);
+#define dvfel_in_vsync_isr()	is_in_vsync_isr((u8)raw_smp_processor_id())
+#endif
 
 /* in the display's vsync interrupt: count it, track the period */
 static void vs_tick_locked(struct dvfel_dev *d)
@@ -809,7 +820,7 @@ static void vs_tick_locked(struct dvfel_dev *d)
 	s64 dt, p;
 	u32 k;
 
-	if (!is_in_vsync_isr())
+	if (!dvfel_in_vsync_isr())
 		return;
 	now = ktime_get();
 	if (!d->vs_ts) {
@@ -972,7 +983,7 @@ static struct vframe_s *outq_pop(struct dvfel_dev *d)
 	vf = d->outq[i];
 	d->outq_head = (d->outq_head + 1) % QUEUE_LEN;
 	d->outq_cnt--;
-	if (d->vc_upstream && d->vs_ts && d->vs_period > 0 && is_in_vsync_isr()) {
+	if (d->vc_upstream && d->vs_ts && d->vs_period > 0 && dvfel_in_vsync_isr()) {
 		/* A/V: the vsync shown in minus the due one */
 		late = (s32)(d->vs_seq - d->outq_due[i]);
 		d->av_hist[late < 0 ? 0 : 1 + min_t(s32, late, 4)]++;
@@ -1615,7 +1626,9 @@ undo:
  * frames itself again (passed through dvfel its cadence suffers: at 60 fps
  * frames went out in pairs). Only once the display holds none of dvfel's own
  * frames (it gives them back to their provider, which would then be the
- * composer); retried from dvfel_put. The composer frames queued in dvfel go
+ * composer); retried from dvfel_put. Nor while dvfel holds an upstream
+ * frame (early release); retried once stage A gave it back. The composer
+ * frames queued in dvfel go
  * back to it; those the display holds it gives back to the composer itself.
  * The map is switched back while nothing goes through dvfel, and its
  * provider is unregistered once no map lists it, so the display gets no
@@ -1636,6 +1649,22 @@ static bool vc_leave(struct dvfel_dev *d, char *id, char *off)
 			spin_unlock_irqrestore(&d->lock, flags);
 			return false;
 		}
+	}
+	/*
+	 * Nor while dvfel holds an upstream frame (early release): the display
+	 * may be sending its buffer again (the player stopped or paused), and
+	 * the composer counts each repeat (fget) on that frame as long as the
+	 * receiver holds it. Given back now, the repeats after the put are never
+	 * released: a decoder buffer and its v4l context leaked per playback
+	 * (serg7461, djnice/vlc-fel-android#9). It goes back once the next frame
+	 * passes through (stage A; the composer has moved on to another buffer
+	 * then, and the leave is retried), or the composer releases it with its
+	 * repeats at its UNREG (display_q_uninit).
+	 */
+	if (d->up_held) {
+		d->leave_pending = true;
+		spin_unlock_irqrestore(&d->lock, flags);
+		return false;
 	}
 	d->leave_pending = false;
 	d->leaving = true;
@@ -1668,9 +1697,6 @@ static bool vc_leave(struct dvfel_dev *d, char *id, char *off)
 		d->outq_head = (d->outq_head + 1) % QUEUE_LEN;
 		d->outq_cnt--;
 	}
-	if (d->up_held)
-		back[n++] = d->up_held;
-	d->up_held = NULL;
 	/* the passthrough frames the display holds go back to the composer itself */
 	memset(d->pass, 0, sizeof(d->pass));
 	d->up_nown = 0;
@@ -1714,11 +1740,11 @@ static void vc_path_apply(struct dvfel_dev *d)
 		d->leave_pending = false;
 	} else if (d->vc_on && d->prov_reg && d->vc_upstream) {
 		/*
-		 * the frames from now on pass through: the upstream frame early
-		 * release kept goes back now (nothing would replace it, and the
-		 * decoder may need its buffer to go on, e.g. after a seek)
+		 * the frames from now on pass through. The upstream frame early
+		 * release kept is not given back here (the display may still send
+		 * its buffer again, see vc_leave): it goes back with the next frame
+		 * passed through, and vc_leave waits for that.
 		 */
-		up_release_held(d);
 		vc_leave(d, id, off);
 		return;
 	}
@@ -2506,8 +2532,12 @@ static int dvfel_thread_a(void *data)
 			d->a_busy = false;
 			spin_unlock_irqrestore(&d->lock, flags);
 			/* passed through: no copy stands in for the held upstream frame */
-			if (!ok && !d->client_ready && d->vc_upstream && READ_ONCE(d->up_held))
+			if (!ok && !d->client_ready && d->vc_upstream && READ_ONCE(d->up_held)) {
 				up_release_held(d);
+				/* vc_leave waited for it */
+				if (READ_ONCE(d->leave_pending))
+					schedule_work(&d->vc_work);
+			}
 			d->kick_b = true;
 			wake_up_interruptible(&d->wq_b);
 		}
