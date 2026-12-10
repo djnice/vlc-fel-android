@@ -3113,7 +3113,8 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
     auto nextCheck = std::chrono::steady_clock::now();
     auto nextOverlay = nextCheck;
     bool bound = false, ended = false;
-    int errLogged = 0;
+    int errLogged = 0, traceLeft = 0;
+    int64_t boundNs = 0;
     uint32_t lastGen = gen;
     struct Cadence
     {
@@ -3183,9 +3184,12 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
       if (!bound)
       {
         bound = true;
+        boundNs = NowNs();
+        traceLeft = 125; // the first ~5 s, one line per frame (debug)
         LOGI("the decoder is bound: first frame %ux%u at %lld us, flags %#x", job.width, job.height,
              (long long)job.pts_us, job.flags);
       }
+      double tGap = -1, tLead = -1, tGpu = -1; // this job, for the start's trace
       {
         // the frames' cadence as the kernel hands them out, every 5 s: the
         // gaps between jobs (the decoder and the kernel's composition chain)
@@ -3194,6 +3198,7 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
         if (cad.lastNs)
         {
           const double gapMs = (now - cad.lastNs) / 1e6;
+          tGap = gapMs;
           cad.maxGap = std::max(cad.maxGap, gapMs);
           cad.gapSum += gapMs;
           if (gapMs > 50)
@@ -3242,6 +3247,7 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
         if (c != m_zCommitNs.end())
         {
           const double leadMs = (NowNs() - c->second) / 1e6;
+          tLead = leadMs;
           cad.leadMin = cad.leadN ? std::min(cad.leadMin, leadMs) : leadMs;
           cad.leadSum += leadMs;
           cad.leadN++;
@@ -3311,6 +3317,7 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
         cad.gpuN++;
         cad.gpuSum += ms;
         cad.gpuMax = std::max<double>(cad.gpuMax, ms);
+        tGpu = ms;
         done.status = DVFEL_DONE_COMPOSED;
       }
       else
@@ -3318,7 +3325,16 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
         m_passthrough++;
         m_noCrc++;
       }
-      if (ioctl(dev, DVFEL_IOC_JOB_DONE, &done) < 0)
+      const int doneRet = ioctl(dev, DVFEL_IOC_JOB_DONE, &done);
+      if (traceLeft > 0)
+      {
+        // the start, frame by frame: where its time goes
+        traceLeft--;
+        LOGD("start %3d: +%5.0f ms pts %8lld ms gap %5.1f gpu %5.1f lead %5.0f flags %#x%s", 125 - traceLeft,
+             (NowNs() - boundNs) / 1e6, (long long)(pts / 1000), tGap, tGpu, tLead, job.flags,
+             doneRet < 0 ? " DONE-ERR" : "");
+      }
+      if (doneRet < 0)
       {
         m_zDoneErrors++;
         if (errno == ETIMEDOUT && !m_zFatal)
