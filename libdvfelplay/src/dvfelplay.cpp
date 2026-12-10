@@ -72,7 +72,10 @@
 #include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <android/looper.h>
+#include <arpa/inet.h>
 #include <dlfcn.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <fcntl.h>
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
@@ -170,6 +173,44 @@ std::mutex g_logLock;
 dvfp_log_fn g_logFn = nullptr;
 void* g_logOpaque = nullptr;
 
+// debug.dvfp.udplog ip:port: every log line also as a UDP datagram there (a
+// box without adb: the player's logcat is its own), read when the process loads
+struct UdpLog
+{
+  int fd{-1};
+  sockaddr_in to{};
+  UdpLog()
+  {
+    char v[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.dvfp.udplog", v) <= 0)
+      return;
+    char* colon = strchr(v, ':');
+    if (!colon)
+      return;
+    *colon = 0;
+    to.sin_family = AF_INET;
+    to.sin_port = htons(static_cast<uint16_t>(atoi(colon + 1)));
+    if (inet_pton(AF_INET, v, &to.sin_addr) == 1)
+      fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  }
+  void Send(int level, const char* msg) const
+  {
+    if (fd < 0)
+      return;
+    char line[600];
+    static const char tag[] = "DIWE";
+    const int n = snprintf(line, sizeof(line), "%.3f dvfelplay %c: %s\n", NowSec(), tag[std::clamp(level, 0, 3)], msg);
+    sendto(fd, line, std::min<size_t>(n > 0 ? n : 0, sizeof(line) - 1), 0, reinterpret_cast<const sockaddr*>(&to),
+           sizeof(to));
+  }
+  static double NowSec()
+  {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+  }
+};
+
 __attribute__((format(printf, 2, 3))) void Log(int level, const char* fmt, ...)
 {
   char msg[512];
@@ -177,6 +218,8 @@ __attribute__((format(printf, 2, 3))) void Log(int level, const char* fmt, ...)
   va_start(ap, fmt);
   vsnprintf(msg, sizeof(msg), fmt, ap);
   va_end(ap);
+  static const UdpLog udp;
+  udp.Send(level, msg);
   std::lock_guard<std::mutex> lock(g_logLock);
   if (g_logFn)
   {
@@ -1107,6 +1150,7 @@ private:
   uint32_t m_zArmFlags{0};
   std::atomic<uint32_t> m_zSessions{0}; // sessions armed (the EL thread restarts at a new one)
   std::atomic<uint32_t> m_zEpoch{0};    // flushes (m_lock): EL packets of an older one are dropped
+  std::map<int64_t, int64_t> m_zCommitNs; // pts -> when its access unit was committed (m_lock)
   std::atomic<uint64_t> m_zRearms{0}, m_zRearmFailed{0};
   std::atomic<uint64_t> m_zElAus{0}, m_zElNoEl{0}, m_zElErrors{0}, m_zResyncs{0};
   std::atomic<uint64_t> m_zBeginErrors{0}, m_zDoneErrors{0}, m_zElMissing{0};
@@ -1440,6 +1484,13 @@ void dvfp::Commit(int64_t pts)
     while (m_metaByPts.size() > MAX_META)
       m_metaByPts.erase(m_metaByPts.begin());
   }
+  if (m_zidoo)
+  {
+    // when the access unit came (the cadence statistics: the input's lead)
+    m_zCommitNs[pts] = NowNs();
+    while (m_zCommitNs.size() > MAX_META)
+      m_zCommitNs.erase(m_zCommitNs.begin());
+  }
   if (!m_pendingEl.empty() && m_elQueue.size() < MAX_EL_QUEUE)
   {
     // the RPU closes the EL access unit as in a demuxed EL stream: without a
@@ -1487,6 +1538,7 @@ void dvfp::Flush()
       m_elQueue.push_back({0, {}, nullptr, true});
       m_metaByPts.clear();
       m_crcByPts.clear();
+      m_zCommitNs.clear();
       m_noCrcLogged = 0;
       m_elCond.notify_all();
     }
@@ -2775,6 +2827,12 @@ bool dvfp::ZidooRearm()
     if (ioctl(dev, DVFEL_ZIOC_DISARM, &disarm) < 0)
       ioctl(dev, DVFEL_IOC_UNREG_BUFS);
   }
+  else
+  {
+    // registered at the start, not armed (a decoder was open then); or a
+    // re-arm that failed before: the buffers anew all the same
+    ioctl(dev, DVFEL_IOC_UNREG_BUFS);
+  }
   m_zGen = 0;
   dvfel_reg_bufs reg = m_zReg;
   if (ioctl(dev, DVFEL_IOC_REG_BUFS, &reg) < 0)
@@ -3020,9 +3078,21 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
         break;
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    if (r < 0 || !arm.gen)
+    const int armErr = r < 0 ? errno : 0;
+    if (armErr == EBUSY)
     {
-      LOGE("ARM_V4L2 (flags %#x) failed: %s", flags, r < 0 ? strerror(errno) : "no generation");
+      // a decoder is open (VLC: its HEVC decoder, before the first access unit
+      // showed the Dolby Vision): the session is armed when the player restarts
+      // the decoder (dvfp_restart_on_flush, dvfp_flush between stop and start)
+      ZidooCaps(dev, caps);
+      LOGI("ARM_V4L2 busy (a decoder is open: path %d, state %#x, vfm %u): the session is armed at the decoder's "
+           "restart",
+           caps.decoder, caps.state, caps.vfm_active);
+      arm.gen = 0;
+    }
+    else if (r < 0 || !arm.gen)
+    {
+      LOGE("ARM_V4L2 (flags %#x) failed: %s", flags, r < 0 ? strerror(armErr) : "no generation");
       fail("cannot arm the FEL session");
       break;
     }
@@ -3031,12 +3101,12 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
     m_zArmFlags = flags;
     m_zGen = gen;
     m_zDev = dev;
-    m_zSessions = 1;
+    m_zSessions = gen ? 1 : 0;
     ready.set_value(true);
     announced = true;
-    LOGI("GPU compositor ready (%s), session %u armed (flags %#x), %dx%d + EL %dx%d, buffers imported as %s",
-         reinterpret_cast<const char*>(glGetString(GL_RENDERER)), gen, flags, m_width, m_height, m_elWidth,
-         m_elHeight, rgb10 ? "RGB10_A2" : "RGBA8");
+    LOGI("GPU compositor ready (%s), session %u%s (flags %#x), %dx%d + EL %dx%d, buffers imported as %s",
+         reinterpret_cast<const char*>(glGetString(GL_RENDERER)), gen, gen ? " armed" : " registered, not armed yet",
+         flags, m_width, m_height, m_elWidth, m_elHeight, rgb10 ? "RGB10_A2" : "RGBA8");
 
     std::shared_ptr<felgpu_meta> current;
     int dither = -1, demo = -1, noGpu = 0;
@@ -3045,6 +3115,13 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
     bool bound = false, ended = false;
     int errLogged = 0;
     uint32_t lastGen = gen;
+    struct Cadence
+    {
+      int64_t since{0}, lastNs{0}, lastPts{0}, step{0};
+      int n{0}, slow{0}, ptsJumps{0}, gpuN{0}, leadN{0}, leadShort{0};
+      double maxGap{0}, gapSum{0}, gpuSum{0}, gpuMax{0}, leadMin{0}, leadSum{0};
+    } cad;
+    cad.since = NowNs();
     while (!m_stop)
     {
       if (m_zGen != lastGen && m_zGen)
@@ -3096,7 +3173,7 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
           LOGI("the kernel ended the FEL session (WAIT_JOB: EIO)%s",
                m_zFatal ? " after a late frame" : ": the decoder stopped");
         }
-        else if (e != EIO && !(ended && e == ENODEV) && errLogged++ < 10)
+        else if (e != EIO && !((ended || !m_zGen) && e == ENODEV) && errLogged++ < 10)
         {
           LOGW("WAIT_JOB: %s", strerror(e));
         }
@@ -3108,6 +3185,43 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
         bound = true;
         LOGI("the decoder is bound: first frame %ux%u at %lld us, flags %#x", job.width, job.height,
              (long long)job.pts_us, job.flags);
+      }
+      {
+        // the frames' cadence as the kernel hands them out, every 5 s: the
+        // gaps between jobs (the decoder and the kernel's composition chain)
+        // and their pts steps (frames skipped or out of order)
+        const int64_t now = NowNs();
+        if (cad.lastNs)
+        {
+          const double gapMs = (now - cad.lastNs) / 1e6;
+          cad.maxGap = std::max(cad.maxGap, gapMs);
+          cad.gapSum += gapMs;
+          if (gapMs > 50)
+            cad.slow++;
+          const int64_t step = static_cast<int64_t>(job.pts_us) - cad.lastPts;
+          if (cad.step <= 0 && step > 0)
+            cad.step = step;
+          if (step <= 0 || (cad.step > 0 && step > cad.step * 3 / 2))
+            cad.ptsJumps++;
+        }
+        cad.lastNs = now;
+        cad.lastPts = static_cast<int64_t>(job.pts_us);
+        cad.n++;
+        if (now - cad.since >= 5000000000LL)
+        {
+          if (cad.n > 1)
+            LOGD("cadence: %d jobs in %.1f s, gap avg %.1f max %.1f ms, %d over 50 ms, %d pts jumps (step %lld us); "
+                 "gpu avg %.1f max %.1f ms; input lead min %.0f avg %.0f ms, %d under 100 ms",
+                 cad.n, (now - cad.since) / 1e9, cad.gapSum / (cad.n - 1), cad.maxGap, cad.slow, cad.ptsJumps,
+                 (long long)cad.step, cad.gpuN ? cad.gpuSum / cad.gpuN : 0.0, cad.gpuMax, cad.leadMin,
+                 cad.leadN ? cad.leadSum / cad.leadN : 0.0, cad.leadShort);
+          const int64_t lastNs = cad.lastNs, lastPts = cad.lastPts, step = cad.step;
+          cad = {};
+          cad.since = now;
+          cad.lastNs = lastNs;
+          cad.lastPts = lastPts;
+          cad.step = step;
+        }
       }
       const int64_t pts = static_cast<int64_t>(job.pts_us);
       const bool haveEl = (job.flags & DVFEL_ZJOB_EL) != 0;
@@ -3122,6 +3236,18 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
           meta = m->second;
           // the frames come in display order: the older mappings are done
           m_metaByPts.erase(m_metaByPts.begin(), m);
+        }
+        // the input's lead: how long before this job its access unit came
+        auto c = FindPts(m_zCommitNs, pts);
+        if (c != m_zCommitNs.end())
+        {
+          const double leadMs = (NowNs() - c->second) / 1e6;
+          cad.leadMin = cad.leadN ? std::min(cad.leadMin, leadMs) : leadMs;
+          cad.leadSum += leadMs;
+          cad.leadN++;
+          if (leadMs < 100)
+            cad.leadShort++;
+          m_zCommitNs.erase(m_zCommitNs.begin(), c);
         }
       }
       if (!meta && m_noCrcLogged < 10)
@@ -3182,6 +3308,9 @@ void dvfp::ZidooGpuThread(std::promise<bool> ready)
         }
         if (m_gpuMs.size() < 1000000)
           m_gpuMs.push_back(ms);
+        cad.gpuN++;
+        cad.gpuSum += ms;
+        cad.gpuMax = std::max<double>(cad.gpuMax, ms);
         done.status = DVFEL_DONE_COMPOSED;
       }
       else

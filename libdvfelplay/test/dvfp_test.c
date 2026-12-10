@@ -143,6 +143,7 @@ struct out_ctx
   pthread_mutex_t lock;
   int64_t base_ns, base_pts; /* clock anchor, base_ns 0: set by the next frame */
   uint64_t rendered, late;
+  int64_t hold_ns; /* debug.dvfp.test.hold_ms */
 };
 
 static void* out_thread(void* arg)
@@ -171,6 +172,14 @@ static void* out_thread(void* arg)
     }
     const int64_t t = o->base_ns + (info.presentationTimeUs - o->base_pts) * 1000;
     pthread_mutex_unlock(&o->lock);
+    /* debug.dvfp.test.hold_ms: the buffer held until that long before its
+     * time, as a player that releases its pictures ahead does (VLC: 140 ms) */
+    if (o->hold_ns > 0)
+    {
+      const int64_t until = t - o->hold_ns;
+      while (!o->stop && now_ns() < until)
+        usleep(2000);
+    }
     if (t < now_ns() - 5000000LL)
     {
       AMediaCodec_releaseOutputBuffer(o->codec, i, 0);
@@ -428,7 +437,7 @@ static void play(void)
     release_name(codec, name);
   }
 
-  struct out_ctx o = {.codec = codec};
+  struct out_ctx o = {.codec = codec, .hold_ns = prop_int("debug.dvfp.test.hold_ms", 0) * 1000000LL};
   pthread_mutex_init(&o.lock, NULL);
   pthread_t ot;
   pthread_create(&ot, NULL, out_thread, &o);
