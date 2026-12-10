@@ -1,0 +1,62 @@
+From ef9152cd17cbf2d705bb7ee9cfbb46af110e3e32 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Thu, 10 Dec 2026 15:03:04 +0000
+Subject: [PATCH] mediacodec: Zidoo FEL, a picture still in time for its
+ display not dropped for its release-ahead date
+
+With the Zidoo firmwares' FEL module (dvfp_restart_on_flush) a picture is
+dated 40 ms early (0075) and the vout drops it 20 ms later than that: up to
+20 ms before its real display time, still showable. About 1 % were (25 of
+2497 on a Z9X 8K, 4K 23.976 FEL), each a visible hitch; the Zidoo player
+drops only 30 ms after the real time. A picture whose real display time
+(decoder_GetDisplayDate) is still ahead is forced there: the vout shows it,
+released for that time. One really late is dropped as before.
+
+Message-Id: <20261210-mediacodec-dovi-zidoo-in-time-forced@djnice>
+---
+ modules/codec/omxil/mediacodec.c | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/modules/codec/omxil/mediacodec.c b/modules/codec/omxil/mediacodec.c
+index 1eca25f18b..292f3d4a5a 100644
+--- a/modules/codec/omxil/mediacodec.c
++++ b/modules/codec/omxil/mediacodec.c
+@@ -655,6 +655,8 @@ struct decoder_sys_t
+             int i_profile; /* the HEVC profile the decoder was chosen for */
+             dvfp *p_dvfp;
+             bool b_dovi; /* the Dolby Vision decoder is in use */
++            /* pictures forced (DoviRestartOnFlush: still in time, not dropped) */
++            unsigned i_dovi_forced;
+             /* every picture released ahead (DOVI_RELEASE_AHEAD), not only
+              * Dolby Vision and 3D MVC ones */
+             bool b_release_ahead;
+@@ -1803,6 +1805,26 @@ static int Video_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
+             if (DoviRestartOnFlush(p_dec) && i_lead > DOVI_RELEASE_AHEAD_FAST)
+                 i_lead = DOVI_RELEASE_AHEAD_FAST;
+             p_pic->date -= i_lead;
++            /* ... and the vout drops a picture 20 ms later than that date,
++             * still up to i_lead - 20 ms before its real time: about 1 % of
++             * them there (one each few seconds, a visible hitch). A picture
++             * whose real display time is still ahead is forced instead (the
++             * vout shows it, released for that time); one really late is
++             * dropped as before (the picture catches up with the sound) */
++            if (DoviRestartOnFlush(p_dec))
++            {
++                const vlc_tick_t i_now = mdate();
++                const vlc_tick_t i_show = decoder_GetDisplayDate(p_dec, p_pic->date + i_lead);
++                if (i_show != VLC_TICK_INVALID && i_show != INT64_MAX
++                 && i_show > i_now + VLC_TICK_FROM_MS(4)
++                 && i_show - i_lead < i_now + VLC_TICK_FROM_MS(25))
++                {
++                    p_pic->b_force = true;
++                    if (p_sys->video.i_dovi_forced++ < 5)
++                        msg_Dbg(p_dec, "Dolby Vision FEL picture %"PRId64" us before its time: forced",
++                                i_show - i_now);
++                }
++            }
+         }
+         p_sys->video.release_lead[p_out->buf.i_index % DVINFO_RING] = i_lead;
+         /* (the decoder core compares the end of a preroll with date + this) */
+-- 
+2.47.3
+
