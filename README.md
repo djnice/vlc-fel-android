@@ -314,6 +314,18 @@ the first MVC file is to play in 3D.
 
 ## Changes
 
+- **v0.2.26-poc** (VLC patches 0071–0073, 0078, 0079; libdvfelplay `2026.12.08.1` with the S928X module
+  `dvfel 2026.12.06.1`, the S905X4 modules, libmvc3dplay and the app patches unchanged):
+  - **Dual-track Dolby Vision MP4 over the network** (0079, [cinefuze#188](https://github.com/djnice/cinefuze/issues/188)):
+    the enhancement layer track is read a chunk at a time instead of one sample per picture. Each picture's jump to
+    the EL and back made VLC read its stream buffer again: over a share or HTTP the input ran at several times the
+    film's bitrate, and the playback buffered after seeks.
+  - **1080i VC-1 / MPEG-2 on Amlogic Codec2 decoders** (0078, [cinefuze#179](https://github.com/djnice/cinefuze/issues/179)):
+    a decoder that gives a frame's two fields as two pictures (Android 12+ firmwares such as Homatics') had half of
+    them dropped; the second field now gets the first one's time plus the field.
+  - 0071: a Blu-ray folder on a network share read through VLC's own access. 0072 (Android before 7) and 0073 (an
+    app's forced-captions flag file) are not used by this app.
+  - The `dvfel 2026.12.10.1` source in `kernel/` (#9) is **not** in this build yet: it comes with the next libdvfelplay.
 - **v0.2.25-poc** (libdvfelplay `2026.12.08.1` with the S928X module `dvfel 2026.12.06.1`, VLC patches 0068–0070;
   the S905X4 modules, libmvc3dplay and the app patches unchanged):
   - **S928X: the module `2026.12.06.1`**, as in the Dune HD plugin `2026.12.06.1-0.2.24`: no FEL hitch about every

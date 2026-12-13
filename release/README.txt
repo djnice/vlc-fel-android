@@ -172,6 +172,11 @@ TUDNIVALÓK
 
 VÁLTOZÁSOK
 ----------
+0.2.26-poc (0071–0073-as, 0078-as és 0079-es VLC-javítás; a libdvfelplay 2026.12.08.1, a modulok, a libmvc3dplay
+          és az app-javítások változatlanok) – kétsávos Dolby Vision MP4 hálózatról: az EL-sávot darabonként olvassa,
+          nem képkockánként, így nem olvas többszörösen, és tekerés után sem pufferel (0079). 1080i VC-1 / MPEG-2
+          Amlogic Codec2-dekóderen (Android 12+): a félképek mind a helyükön (0078). Hálózati Blu-ray-mappa a VLC
+          saját elérésén át (0071).
 0.2.25-poc (libdvfelplay 2026.12.08.1 a 2026.12.06.1-es S928X-modullal, 0068–0070-es VLC-javítás; az S905X4-es
           modulok, a libmvc3dplay és az app-javítások változatlanok) – S928X: a 2026.12.06.1-es modul (mint a
           2026.12.06.1-0.2.24-es Dune HD pluginben): nincs ~40 másodpercenkénti rándulás a 261128-as firmware-en;
@@ -510,6 +515,11 @@ NOTES
 
 CHANGES
 -------
+0.2.26-poc (VLC patches 0071–0073, 0078 and 0079; libdvfelplay 2026.12.08.1, the modules, libmvc3dplay and the
+          app patches unchanged) - dual-track Dolby Vision MP4 over the network: the EL track is read a chunk at a
+          time instead of one sample per picture, no more reading several times over and buffering after seeks
+          (0079). 1080i VC-1 / MPEG-2 on Amlogic Codec2 decoders (Android 12+): every field in its place (0078). A
+          network Blu-ray folder read through VLC's own access (0071).
 0.2.25-poc (libdvfelplay 2026.12.08.1 with the S928X module 2026.12.06.1, VLC patches 0068–0070; the S905X4
           modules, libmvc3dplay and the app patches unchanged) - S928X: the module 2026.12.06.1 (as in the Dune HD
           plugin 2026.12.06.1-0.2.24): no hitch about every 40 s on firmware 261128; on R22/R24 installed at the
