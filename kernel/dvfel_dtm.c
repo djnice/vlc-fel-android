@@ -114,6 +114,23 @@ static u32 dtm_maxw;			/* the widest frame measured (an enhancement layer's are 
 static uint dtm_dv_src = 1000;		/* nits: the Dolby core's HDR10 target (the scene peak's ceiling in mode 5) */
 module_param(dtm_dv_src, uint, 0644);
 
+/*
+ * Picture controls ("dtmp <name> <value>" on /dev/dvfel, live; a player's sliders): knee and shadow shape the curve
+ * (dvfel_dtm_curve.h), speed scales the peak's rise and fall (25..400 %); target (nits) and peak (dtm_peak_permille)
+ * as before. A change makes the curve again from the last smoothed peak at once (dtm_regain).
+ */
+static int dtm_knee, dtm_shadow;
+static uint dtm_speed = 100;
+module_param(dtm_knee, int, 0644);
+module_param(dtm_shadow, int, 0644);
+module_param(dtm_speed, uint, 0644);
+static atomic_t dtm_par_gen = ATOMIC_INIT(0);
+
+static void dtm_curve(u32 *g, u32 lw_q, u32 target)
+{
+	dtm_gains(g, dtm_x, dtm_pqx, lw_q, clamp(target, 100u, 10000u), READ_ONCE(dtm_knee), READ_ONCE(dtm_shadow));
+}
+
 static u32 dtm_nits(u32 q)
 {
 	return (u32)((dtm_lin_from_pq(q) * 10000 + (DTM_LIN_MAX >> 1)) >> 32);
@@ -187,9 +204,9 @@ static void dtm_measure(const struct dtm_desc *d)
 		dtm_s = pk_q;
 		dtm_cuts++;
 	} else if (pk_q > dtm_s) {
-		dtm_s += ((pk_q - dtm_s) * min(READ_ONCE(dtm_rise), 16u) + 15) / 16;
+		dtm_s += ((pk_q - dtm_s) * min(READ_ONCE(dtm_rise) * clamp(READ_ONCE(dtm_speed), 25u, 400u) / 100, 16u) + 15) / 16;
 	} else {
-		dtm_s -= ((dtm_s - pk_q) * min(READ_ONCE(dtm_fall), 256u)) / 256;
+		dtm_s -= ((dtm_s - pk_q) * min(READ_ONCE(dtm_fall) * clamp(READ_ONCE(dtm_speed), 25u, 400u) / 100, 256u)) / 256;
 	}
 	dtm_frames++;
 	dtm_peak = dtm_nits(pk_q);
@@ -200,9 +217,9 @@ static void dtm_measure(const struct dtm_desc *d)
 		/* the Dolby core has already brought the scene down to its own HDR10 target */
 		u32 src = dtm_pq_from_lin(dtm_lin_from_nits(clamp(READ_ONCE(dtm_dv_src), 100u, 10000u)));
 
-		dtm_gains(g, dtm_x, dtm_pqx, min(dtm_s, src), clamp(target, 100u, 10000u));
+		dtm_curve(g, min(dtm_s, src), target);
 	} else {
-		dtm_gains(g, dtm_x, dtm_pqx, dtm_s, clamp(target, 100u, 10000u));
+		dtm_curve(g, dtm_s, target);
 	}
 
 	spin_lock_irqsave(&dtm_tag_lock, flags);
@@ -738,6 +755,7 @@ static struct kprobe dtm_l1_kp = { .symbol_name = "read_md", .pre_handler = dtm_
 static bool dtm5_l1_gains(u32 *g, u32 target)
 {
 	static u32 q_last, t_last;
+	static int gen_last = -1;
 	static u32 g_last[DTM_OE_X];
 	u32 l1 = READ_ONCE(dtm_l1_pq), q, src;
 
@@ -746,10 +764,11 @@ static bool dtm5_l1_gains(u32 *g, u32 target)
 	q = (u32)(((u64)l1 * 65535 + 2047) / 4095);
 	src = dtm_pq_from_lin(dtm_lin_from_nits(clamp(READ_ONCE(dtm_dv_src), 100u, 10000u)));
 	q = min(q, src);
-	if (q != q_last || target != t_last) {
-		dtm_gains(g_last, dtm_x, dtm_pqx, q, target);
+	if (q != q_last || target != t_last || atomic_read(&dtm_par_gen) != gen_last) {
+		dtm_curve(g_last, q, target);
 		q_last = q;
 		t_last = target;
+		gen_last = atomic_read(&dtm_par_gen);
 		dtm_l1 = dtm_nits(l1 << 4);
 		dtm5_src = dtm_nits(q);
 		dtm5_l1_curves++;
@@ -906,7 +925,7 @@ static int dtm5_on(void)
 		return -ENOENT;
 	dtm_oetf_make(t);
 	/* until the first measurement: the curve from the Dolby target to ours */
-	dtm_gains(dtm5_gain, dtm_x, dtm_pqx, dtm_pq_from_lin(dtm_lin_from_nits(clamp(READ_ONCE(dtm_dv_src), 100u, 10000u))), t);
+	dtm_curve(dtm5_gain, dtm_pq_from_lin(dtm_lin_from_nits(clamp(READ_ONCE(dtm_dv_src), 100u, 10000u))), t);
 	dtm5_restore = 0;
 	dtm5_force = 1;
 	dtm5_setups = dtm5_gain_writes = dtm5_idle = 0;
@@ -1204,6 +1223,68 @@ static int dtm_start(int mode)
 	return 0;
 }
 
+/* dtm_lock held: the curve made again from the last smoothed peak, for the frame on screen (a control changed) */
+static void dtm_regain(void)
+{
+	u32 g[DTM_OE_X], t = clamp(READ_ONCE(dtm_target), 100u, 10000u), lw = dtm_s;
+	unsigned long flags;
+	int i;
+
+	atomic_inc(&dtm_par_gen);
+	if (!DTM_MAPS(dtm_on) || !lw)
+		return;
+	if (dtm_on == 5)
+		lw = min(lw, dtm_pq_from_lin(dtm_lin_from_nits(clamp(READ_ONCE(dtm_dv_src), 100u, 10000u))));
+	dtm_curve(g, lw, t);
+	spin_lock_irqsave(&dtm_tag_lock, flags);
+	if (dtm_newest_i >= 0) {
+		i = dtm_tag_next++ % DTM_TAGS;
+		dtm_tags[i].key = dtm_tags[dtm_newest_i].key;
+		dtm_tags[i].t = ktime_get_ns();
+		memcpy(dtm_tags[i].gain, g, sizeof(g));
+		dtm_tags[i].used = true;
+		dtm_newest_i = i;
+	}
+	spin_unlock_irqrestore(&dtm_tag_lock, flags);
+}
+
+/* dtm_lock held: "dtmp <name> <value>" */
+static int dtm_param(const char *name, int v)
+{
+	if (!strcmp(name, "target")) {
+		if (v < 100 || v > 10000)
+			return -EINVAL;
+		WRITE_ONCE(dtm_target, v);
+		if (dtm_on == 3 || dtm_on == 5) {
+			/* (the PQ OETF's full scale and the HDR10 packet follow the target) */
+			dtm_oetf_make(v);
+			dtm_md_make(v);
+			if (dtm_on == 3)
+				WRITE_ONCE(dtm_stage_pending, 1);
+			else
+				WRITE_ONCE(dtm5_force, 1);
+			if (dtm_on == 3)
+				schedule_delayed_work(&dtm_pkt_work, 0);
+		}
+	} else if (!strcmp(name, "knee") || !strcmp(name, "shadow")) {
+		if (v < -50 || v > 50)
+			return -EINVAL;
+		WRITE_ONCE(*(name[0] == 'k' ? &dtm_knee : &dtm_shadow), v);
+	} else if (!strcmp(name, "peak")) {
+		if (v < 990 || v > 1000)
+			return -EINVAL;
+		WRITE_ONCE(dtm_peak_permille, v);
+	} else if (!strcmp(name, "speed")) {
+		if (v < 25 || v > 400)
+			return -EINVAL;
+		WRITE_ONCE(dtm_speed, v);
+	} else {
+		return -EINVAL;
+	}
+	dtm_regain();
+	return 0;
+}
+
 /*
  * /dev/dvfel write: "dtm 1 <target nits>" (SDR out), "dtm 3 <target nits>" (HDR10 out), "dtm 5 <target nits>" (Dolby
  * Vision via the Dolby core's HDR10 output), "dtm 2" (measuring only) or "dtm 0"
@@ -1219,6 +1300,17 @@ static ssize_t dvfel_write(struct file *f, const char __user *ubuf, size_t len, 
 	if (copy_from_user(buf, ubuf, len))
 		return -EFAULT;
 	buf[len] = 0;
+	if (!strncmp(buf, "dtmp ", 5)) {
+		char name[12];
+		int v;
+
+		if (sscanf(buf, "dtmp %11s %d", name, &v) != 2)
+			return -EINVAL;
+		mutex_lock(&dtm_lock);
+		ret = dtm_param(name, v);
+		mutex_unlock(&dtm_lock);
+		return ret ? ret : len;
+	}
 	n = sscanf(buf, "dtm %d %u", &on, &nits);
 	if (n < 1 || on < 0 || on > 5 || on == 4 || (DTM_MAPS(on) && (n < 2 || nits < 100 || nits > 10000)))
 		return -EINVAL;

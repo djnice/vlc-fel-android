@@ -74,11 +74,16 @@ static inline u64 dtm_lin_from_nits(u32 nits)
 	return nits >= 10000 ? DTM_LIN_MAX : (DTM_LIN_MAX * nits + 5000) / 10000;
 }
 
+/* the shadow control's reach: below this PQ (Q16, ~10 nits) */
+#define DTM_SHADOW_PQ	19661
+
 /*
  * gains for scene peak lw_q (PQ Q16) and target P nits; pqx[] = PQ Q16 of the x-grid, x[] = the grid.
- * Returns the knee start KS (Q16), for logging.
+ * knee (-50..50): the knee start moved - up towards the top (more of the picture 1:1, a later and harder roll-off)
+ * or down towards black (an earlier, softer one); shadow (-50..50): the picture below ~10 nits lifted or deepened,
+ * by up to that many percent at black, fading out towards 10 nits. Returns the knee start KS (Q16), for logging.
  */
-static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u32 p_nits)
+static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u32 p_nits, int knee, int shadow)
 {
 	u32 p_q = dtm_pq_from_lin(dtm_lin_from_nits(p_nits));
 	s64 maxlum, ks, e1, e2, t, t2, t3, h00, h10, h01;
@@ -91,6 +96,13 @@ static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u
 	ks = (3 * maxlum) / 2 - 32768;
 	if (ks < 0)
 		ks = 0;
+	knee = clamp(knee, -50, 50);
+	if (ks < 65536) {
+		if (knee > 0)
+			ks += (65536 - ks) * knee / 100;
+		else if (knee < 0)
+			ks = ks * (100 + knee) / 100;
+	}
 	for (i = 0; i < DTM_OE_X; i++) {
 		if (!x[i]) {
 			g = (u64)10000 * DTM_GAIN_ONE / p_nits;
@@ -115,6 +127,12 @@ static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u
 		lout = dtm_lin_from_pq((u32)((e2 * lw_q) >> 16));
 		/* y in SDR full scale: Lout / P */
 		y = lout * 10000 / p_nits;
+		if (shadow && pqx[i] < DTM_SHADOW_PQ) {
+			s64 w = ((s64)(DTM_SHADOW_PQ - pqx[i]) << 16) / DTM_SHADOW_PQ;
+
+			w = (w * w) >> 16;
+			y = (u64)((s64)y * (65536 + clamp(shadow, -50, 50) * w / 100) >> 16);
+		}
 		if (y > DTM_LIN_MAX)
 			y = DTM_LIN_MAX;
 		/* rounded up: never below the curve, so the top stays at full scale (the stage clips there) */
