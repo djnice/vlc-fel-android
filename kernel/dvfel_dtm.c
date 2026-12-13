@@ -590,6 +590,37 @@ static int dtm_oetf_now_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops dtm_oetf_now_ops = { .get = dtm_oetf_now_get };
 module_param_cb(dtm_oetf_now, &dtm_oetf_now_ops, NULL, 0400);
 
+/*
+ * cat dtm_stage_regs: VD1's HDR2 CTRL, its ADPS registers, the first / last words of its OETF and OOTF tables - to
+ * see which chain the stage runs (HDR -> SDR: CTRL 0x205e here; a stage bypassed: e.g. 0x00010040 - an HDR_HDR
+ * request on this 5.4 kernel left it so, 2026-12-13)
+ */
+#define HDR2_OGAIN_ADDR	0x26	/* from HDR2_CTRL */
+#define HDR2_OGAIN_DATA	0x27
+static int dtm_stage_regs_get(char *buf, const struct kernel_param *kp)
+{
+	u32 b = dtm_hdr2[0], w[75];
+	int len, i;
+
+	len = scnprintf(buf, PAGE_SIZE, "ctrl %08x adps %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			aml_read_vcbus(b), aml_read_vcbus(b + 0x28), aml_read_vcbus(b + 0x29), aml_read_vcbus(b + 0x2a),
+			aml_read_vcbus(b + 0x2b), aml_read_vcbus(b + 0x2c), aml_read_vcbus(b + 0x2d), aml_read_vcbus(b + 0x2e),
+			aml_read_vcbus(b + 0x2f));
+	aml_write_vcbus(b + HDR2_OETF_ADDR, 0);
+	for (i = 0; i < 75; i++)
+		w[i] = aml_read_vcbus(b + HDR2_OETF_DATA);
+	len += scnprintf(buf + len, PAGE_SIZE - len, "oetf %08x %08x %08x %08x .. %08x %08x %08x\n",
+			 w[0], w[1], w[2], w[3], w[72], w[73], w[74]);
+	aml_write_vcbus(b + HDR2_OGAIN_ADDR, 0);
+	for (i = 0; i < 75; i++)
+		w[i] = aml_read_vcbus(b + HDR2_OGAIN_DATA);
+	len += scnprintf(buf + len, PAGE_SIZE - len, "ogain %08x %08x %08x %08x .. %08x %08x %08x\n",
+			 w[0], w[1], w[2], w[3], w[72], w[73], w[74]);
+	return len;
+}
+static const struct kernel_param_ops dtm_stage_regs_ops = { .get = dtm_stage_regs_get };
+module_param_cb(dtm_stage_regs, &dtm_stage_regs_ops, NULL, 0400);
+
 /* dtm_lock held: mode 3's own parts on / off */
 static int dtm_hdr_on(void)
 {
