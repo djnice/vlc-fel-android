@@ -32,7 +32,7 @@
 #include <linux/types.h>
 
 /* module version (/sys/module/dvfel/version); compositors may require a minimum */
-#define DVFEL_VERSION		"2026.12.10.1"
+#define DVFEL_VERSION		"2026.12.13.1"
 
 #define DVFEL_MAX_BUFS		4
 /* bytes needed per buffer (includes a write-MIF margin) */
@@ -175,5 +175,14 @@ struct dvfel_reg_bufs2 {
  * unregisters.
  */
 #define DVFEL_IOC_SET_LEAD	_IOW(DVFEL_IOC_MAGIC, 9, __u32)
+
+/*
+ * Dynamic HDR10 -> SDR tone mapping (Android, since 2026.12.13.1): write the text
+ * "dtm 1 <nits>" (100..10000: these nits become SDR white) to /dev/dvfel; it stays on
+ * until "dtm 0" or until that file is closed, so a player keeps the file open while it
+ * plays. A later writer takes it over. It only acts while the display path converts
+ * HDR10 to SDR. Status: /sys/module/dvfel/parameters/dtm_* (dtm_on, dtm_target,
+ * dtm_peak, dtm_smooth, dtm_frames, ...).
+ */
 
 #endif

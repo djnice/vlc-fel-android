@@ -3439,6 +3439,19 @@ out_vf:
 	return copy_to_user(arg, &r, sizeof(r)) ? -EFAULT : 0;
 }
 
+#ifdef DVFEL_KERNEL_54
+/* dynamic HDR10 -> SDR tone mapping (Android): "dtm 1 <nits>" written to /dev/dvfel */
+#include "dvfel_dtm.c"
+#else
+static ssize_t dvfel_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
+{
+	return -EOPNOTSUPP;
+}
+static void dtm_release(struct file *f) { }
+static void dtm_init(void) { }
+static void dtm_exit(void) { }
+#endif
+
 static long dvfel_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	struct dvfel_dev *d = gdev;
@@ -3497,6 +3510,7 @@ static int dvfel_release(struct inode *inode, struct file *f)
 {
 	struct dvfel_dev *d = gdev;
 
+	dtm_release(f);
 	mutex_lock(&d->client_lock);
 	if (d->client == f) {
 		client_unreg(d);
@@ -3512,6 +3526,7 @@ static const struct file_operations dvfel_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = dvfel_ioctl,
 	.compat_ioctl = dvfel_ioctl,
+	.write = dvfel_write,
 	.release = dvfel_release,
 };
 
@@ -3822,6 +3837,7 @@ static int __init dvfel_init(void)
 #ifdef DVFEL_KERNEL_54
 	INIT_WORK(&gpu_work, gpu_work_fn);
 #endif
+	dtm_init();
 
 	d->misc.minor = MISC_DYNAMIC_MINOR;
 	d->misc.name = DRV_NAME;
@@ -3868,6 +3884,7 @@ static int __init dvfel_init(void)
 err_misc:
 	misc_deregister(&d->misc);
 err_free:
+	dtm_exit();
 	kfree(d);
 	gdev = NULL;
 	return ret;
@@ -3888,11 +3905,12 @@ static void __exit dvfel_exit(void)
 		pr_warn(DRV_NAME ": vfm map %s left routed through dvfel\n", VC_MAP_ID);
 
 	debugfs_remove_recursive(d->dbg);
+	misc_deregister(&d->misc);	/* no new writer: then the tone mapping ends */
+	dtm_exit();
 	vf_unreg_receiver(&d->recv);
 	vf_unreg_receiver(&d->el_recv);
 	if (d->prov_reg)
 		vf_unreg_provider(&d->prov);
-	misc_deregister(&d->misc);
 	mutex_lock(&d->client_lock);
 	if (d->client_nbufs)
 		client_unreg(d);
