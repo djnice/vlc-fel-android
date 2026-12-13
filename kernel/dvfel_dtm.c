@@ -24,7 +24,18 @@
 #include <linux/mm.h>
 #include <linux/dma-direction.h>
 #include <linux/workqueue.h>
+#include <linux/kallsyms.h>
 #include <linux/amlogic/media/amvecm/hdr10_tmo_alg.h>
+#include <linux/amlogic/media/amvecm/hdr2_ext.h>
+#include <linux/amlogic/media/amvecm/amvecm.h>
+#include <linux/amlogic/media/registers/register_map.h>
+#include <linux/amlogic/media/utils/vdec_reg.h>
+#include <linux/amlogic/media/vout/vinfo.h>
+#include <linux/amlogic/media/vout/vout_notify.h>
+
+/* tone mapping modes: 1 SDR output, 3 HDR10 output (2: measuring only) */
+#define DTM_MAPS(m)	((m) == 1 || (m) == 3)
+struct matrix_s;
 
 #include "dvfel_dtm_pq.h"
 #include "dvfel_dtm_curve.h"
@@ -115,7 +126,7 @@ static void dtm_measure(const struct dtm_desc *d)
 	bool cut;
 	int i;
 
-	if ((dtm_on == 1 && !target) || !pfn_valid(PHYS_PFN(d->y)) || !pfn_valid(PHYS_PFN(d->y + ylen - 1)) ||
+	if ((DTM_MAPS(dtm_on) && !target) || !pfn_valid(PHYS_PFN(d->y)) || !pfn_valid(PHYS_PFN(d->y + ylen - 1)) ||
 	    !pfn_valid(PHYS_PFN(d->uv)) || !pfn_valid(PHYS_PFN(d->uv + uvlen - 1)) ||
 	    codec_mm_video_tvp_enabled()) {
 		dtm_skipped++;
@@ -173,7 +184,7 @@ static void dtm_measure(const struct dtm_desc *d)
 	dtm_frames++;
 	dtm_peak = dtm_nits(pk_q);
 	dtm_smooth = dtm_nits(dtm_s);
-	if (dtm_on != 1)
+	if (!DTM_MAPS(dtm_on))
 		return;	/* measuring only */
 	dtm_gains(g, dtm_x, dtm_pqx, dtm_s, clamp(target, 100u, 10000u));
 
@@ -257,6 +268,13 @@ static int dtm_shown_pre(struct kprobe *kp, struct pt_regs *regs)
 }
 static struct kprobe dtm_shown_kp = { .symbol_name = "amvecm_matrix_process", .pre_handler = dtm_shown_pre };
 
+static void dtm_osd_vsync(void);
+static void dtm_stage_vsync(void);
+/* the menus' planes (mode 3): 1 SDR -> HDR wanted, 0 bypass, -1 nothing; dtm_osd_have: what is set (dtm_osd_vsync) */
+static int dtm_osd_want = -1, dtm_osd_have = -1;
+/* mode 3's tables to write in the next vsync (VPP registers only go through amvecm's queue there) */
+static int dtm_stage_pending;
+
 /* amvecm, vsync: the gains for the frame going up */
 static void dtm_alg(struct aml_tmo_reg_sw *reg, u32 *gain, int *hist)
 {
@@ -266,6 +284,9 @@ static void dtm_alg(struct aml_tmo_reg_sw *reg, u32 *gain, int *hist)
 	bool matched = false;
 
 	dtm_calls++;
+	/* (mode 3: its tables and the menus' planes in the vsync, where amvecm's register queue works) */
+	dtm_stage_vsync();
+	dtm_osd_vsync();
 	spin_lock_irqsave(&dtm_tag_lock, flags);
 	for (i = 0; i < DTM_TAGS && key; i++)
 		if (dtm_tags[i].used && dtm_tags[i].key == key) {
@@ -290,17 +311,368 @@ static void dtm_alg(struct aml_tmo_reg_sw *reg, u32 *gain, int *hist)
 		dtm_stock_alg(reg, gain, hist);
 }
 
+/*
+ * HDR10 output (mode 3, "dtm 3 <nits>"): the display path still converts HDR10 to SDR (the player has the box set
+ * so), and our curve maps the scene into 0..<nits> as in mode 1; then the stage's output is turned back into HDR10:
+ * its OETF table becomes PQ (the curve's full scale = <nits>), the gamut stage (BT.2020 -> 709) is switched off,
+ * its output matrix is BT.2020's, the HDMI gets an HDR10 infoframe (PQ, BT.2020) and the menus' planes SDR -> HDR
+ * instead of bypass. Amlogic writes its own tables at every HDR -> SDR setup: ours follow each of its writes
+ * (kretprobes on s5_set_oetf_lut / s5_set_hdr_matrix) in the same vsync queue.
+ */
+#define DTM_NSLICE	4
+static const u32 dtm_hdr2[DTM_NSLICE] = { 0x25a0, 0x26a0, 0x2ca0, 0x3ea0 };	/* VD1, its slices 1-3: HDR2_CTRL */
+#define HDR2_OETF_ADDR	0x20	/* from HDR2_CTRL */
+#define HDR2_OETF_DATA	0x21
+#define HDR2_MTXO	0x0e	/* MATRIXO_COEF00_01 .. COEF22: +0x0e .. +0x12 */
+#define HDR_GAMUT_MTX_SEL	2
+#define HDR_OUT_MTX_SEL		3
+static const int dtm_mtxo2020[9] = { 230, 594, 52, -125, -323, 448, 448, -412, -36 };	/* 13-bit, Y x 219/256 */
+static u32 dtm_oetf[DTM_OE_X];		/* 12-bit PQ codes on the OE x-grid, full scale = the target */
+static ulong dtm_hdr_writes, dtm_osd_rw;
+module_param(dtm_hdr_writes, ulong, 0444);
+module_param(dtm_osd_rw, ulong, 0444);
+static enum hdr_process_sel (*dtm_hdr_func)(enum hdr_module_sel m, u32 sel, struct vinfo_s *vinfo,
+					   struct matrix_s *gmt, enum vpp_index_e vpp);
+static void dtm_pkt_fn(struct work_struct *w);
+static DECLARE_DELAYED_WORK(dtm_pkt_work, dtm_pkt_fn);
+
+static int dtm_slice(int module)
+{
+	switch (module) {
+	case VD1_HDR: return 0;
+	case S5_VD1_SLICE1: return 1;
+	case S5_VD1_SLICE2: return 2;
+	case S5_VD1_SLICE3: return 3;
+	}
+	return -1;
+}
+
+static void dtm_oetf_make(u32 target)
+{
+	int i;
+
+	for (i = 0; i < DTM_OE_X; i++) {
+		u64 lin = div_u64(dtm_x[i] * target, 10000);
+
+		dtm_oetf[i] = (u32)(((u64)dtm_pq_from_lin(lin) * 4095 + 32768) >> 16);
+	}
+}
+
+static void dtm_put_oetf(int s)
+{
+	u32 b = dtm_hdr2[s];
+	int i;
+
+	VSYNC_WR_MPEG_REG(b + HDR2_OETF_ADDR, 0);
+	for (i = 0; i < DTM_OE_X / 2; i++)
+		VSYNC_WR_MPEG_REG(b + HDR2_OETF_DATA, (dtm_oetf[2 * i + 1] << 16) | dtm_oetf[2 * i]);
+	VSYNC_WR_MPEG_REG(b + HDR2_OETF_DATA, dtm_oetf[DTM_OE_X - 1]);
+	dtm_hdr_writes++;
+}
+
+static void dtm_put_mtxo(int s)
+{
+	u32 b = dtm_hdr2[s] + HDR2_MTXO;
+	const int *c = dtm_mtxo2020;
+
+	VSYNC_WR_MPEG_REG(b, ((u32)c[0] << 16) | ((u32)c[1] & 0x1fff));
+	VSYNC_WR_MPEG_REG(b + 1, ((u32)c[2] << 16) | ((u32)c[3] & 0x1fff));
+	VSYNC_WR_MPEG_REG(b + 2, ((u32)c[4] << 16) | ((u32)c[5] & 0x1fff));
+	VSYNC_WR_MPEG_REG(b + 3, ((u32)c[6] << 16) | ((u32)c[7] & 0x1fff));
+	VSYNC_WR_MPEG_REG(b + 4, (u32)c[8] & 0x1fff);
+}
+
+/* (HDR2_CTRL bits 6-7: 1 gamut before the OOTF, 2 after, 0 none) */
+static void dtm_put_gamut_off(int s)
+{
+	VSYNC_WR_MPEG_REG_BITS(dtm_hdr2[s], 0, 6, 2);
+}
+
+struct dtm_set_ent { int module; int sel; };
+
+static int dtm_oetf_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	((struct dtm_set_ent *)ri->data)->module = (int)regs->regs[0];
+	return 0;
+}
+
+static int dtm_oetf_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	int s = dtm_slice(((struct dtm_set_ent *)ri->data)->module);
+
+	if (READ_ONCE(dtm_on) == 3 && s >= 0)
+		dtm_put_oetf(s);
+	return 0;
+}
+
+static int dtm_mtx_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct dtm_set_ent *e = (struct dtm_set_ent *)ri->data;
+
+	e->module = (int)regs->regs[0];
+	e->sel = (int)regs->regs[1];
+	return 0;
+}
+
+static int dtm_mtx_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct dtm_set_ent *e = (struct dtm_set_ent *)ri->data;
+	int s = dtm_slice(e->module);
+
+	if (READ_ONCE(dtm_on) != 3 || s < 0)
+		return 0;
+	if (e->sel == HDR_GAMUT_MTX_SEL)
+		dtm_put_gamut_off(s);
+	else if (e->sel == HDR_OUT_MTX_SEL)
+		dtm_put_mtxo(s);
+	return 0;
+}
+
+static struct kretprobe dtm_oetf_rp = {
+	.kp.symbol_name = "s5_set_oetf_lut", .entry_handler = dtm_oetf_entry, .handler = dtm_oetf_ret,
+	.data_size = sizeof(struct dtm_set_ent), .maxactive = 8,
+};
+static struct kretprobe dtm_mtx_rp = {
+	.kp.symbol_name = "s5_set_hdr_matrix", .entry_handler = dtm_mtx_entry, .handler = dtm_mtx_ret,
+	.data_size = sizeof(struct dtm_set_ent), .maxactive = 8,
+};
+
+/* the menus' planes: SDR -> HDR instead of bypass while the output is HDR10 */
+static int dtm_hf_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	int m = (int)regs->regs[0];
+	u32 sel = (u32)regs->regs[1];
+
+	if (READ_ONCE(dtm_osd_want) == 1 && (m == OSD1_HDR || m == OSD2_HDR || m == OSD3_HDR) && (sel & HDR_BYPASS)) {
+		regs->regs[1] = (sel & (RGB_OSD | RGB_VDIN | FULL_VDIN)) | SDR_HDR;
+		dtm_osd_rw++;
+	}
+	return 0;
+}
+static struct kprobe dtm_hf_kp = { .symbol_name = "hdr_func", .pre_handler = dtm_hf_pre };
+
+/*
+ * The menus' planes set up again by hdr_func's own run for them (CFI is permissive on these kernels) - only in the
+ * vsync (dtm_alg), where amvecm's register queue (RDMA) takes writes: from a process every write failed with a
+ * stack dump and left the planes' stage half set (2026-12-13)
+ */
+static void dtm_osd_setup(bool hdr)
+{
+	WRITE_ONCE(dtm_osd_want, hdr ? 1 : 0);
+}
+
+/* vsync (dtm_alg): mode 3's tables over the stage as it is when it starts */
+static void dtm_stage_vsync(void)
+{
+	int s;
+
+	if (!READ_ONCE(dtm_stage_pending) || READ_ONCE(dtm_on) != 3)
+		return;
+	WRITE_ONCE(dtm_stage_pending, 0);
+	for (s = 0; s < DTM_NSLICE; s++) {
+		/* (a slice not in use: its HDR2 stage off - bit 13, on in VD1's 0x205e under HDR -> SDR) */
+		if (s && !(aml_read_vcbus(dtm_hdr2[s]) & BIT(13)))
+			continue;
+		dtm_put_oetf(s);
+		dtm_put_gamut_off(s);
+		dtm_put_mtxo(s);
+	}
+}
+
+/* vsync (dtm_alg) */
+static void dtm_osd_vsync(void)
+{
+	int want = READ_ONCE(dtm_osd_want);
+	struct vinfo_s *vi;
+	u32 sel;
+
+	if (want < 0 || want == dtm_osd_have || !dtm_hdr_func)
+		return;
+	vi = get_current_vinfo();
+	if (!vi)
+		return;
+	sel = (want ? SDR_HDR : HDR_BYPASS) | RGB_OSD;
+	dtm_hdr_func(OSD1_HDR, sel, vi, NULL, VPP_TOP0);
+	dtm_hdr_func(OSD3_HDR, sel, vi, NULL, VPP_TOP0);
+	dtm_osd_have = want;
+}
+
+/* the HDR10 infoframe: PQ, BT.2020, the target as the mastering peak and MaxCLL */
+static struct master_display_info_s dtm_md_hdr;
+static ulong dtm_pkt_rw;
+module_param(dtm_pkt_rw, ulong, 0444);
+
+static void dtm_md_make(u32 t)
+{
+	struct master_display_info_s *md = &dtm_md_hdr;
+
+	memset(md, 0, sizeof(*md));
+	md->present_flag = 1;
+	md->features = (1u << 30) | (9u << 16) | (0x10u << 8) | 9u;	/* colorimetry 2020, BT.2020, PQ, 2020 NCL */
+	md->primaries[0][0] = 8500;	/* G, B, R x / y, 50000 = 1 */
+	md->primaries[0][1] = 39850;
+	md->primaries[1][0] = 6550;
+	md->primaries[1][1] = 2300;
+	md->primaries[2][0] = 35400;
+	md->primaries[2][1] = 14600;
+	md->white_point[0] = 15635;
+	md->white_point[1] = 16450;
+	md->luminance[0] = t;
+	md->luminance[1] = 50;		/* 0.005 nits */
+	md->max_content = t;
+}
+
+/*
+ * The HDMI driver's HDR packet (vout_device->fresh_tx_hdr_pkt): amvecm sends SDR's right after ours and again and
+ * again (a converted picture, an HDR sink) - while mode 3 runs, every caller's packet is ours (kprobe at its address)
+ */
+static int dtm_pkt_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	if (READ_ONCE(dtm_on) == 3) {
+		if (regs->regs[0] != (unsigned long)&dtm_md_hdr)
+			dtm_pkt_rw++;
+		regs->regs[0] = (unsigned long)&dtm_md_hdr;
+	}
+	return 0;
+}
+static struct kprobe dtm_pkt_kp = { .pre_handler = dtm_pkt_pre };
+static bool dtm_pkt_on;
+
+/* the HDR packet sent now: ours (HDR10), or SDR's again */
+static void dtm_send_pkt(bool hdr)
+{
+	struct vinfo_s *vi = get_current_vinfo();
+	struct master_display_info_s sdr = { .present_flag = 1, .features = (1u << 16) | (1u << 8) | 1u };
+
+	if (!vi || !vi->vout_device || !vi->vout_device->fresh_tx_hdr_pkt)
+		return;
+	vi->vout_device->fresh_tx_hdr_pkt(hdr ? &dtm_md_hdr : &sdr);
+}
+
+static void dtm_pkt_fn(struct work_struct *w)
+{
+	if (READ_ONCE(dtm_on) == 3)
+		dtm_send_pkt(true);
+}
+
+/*
+ * SDR's packet again after mode 3, a few times: the player's end often switches the HDMI mode back to the desktop's
+ * at the same moment, and a packet sent while it is between modes is lost - the TV stayed in HDR10 over the menus
+ * (2026-12-13, the .60)
+ */
+static int dtm_sdr_tries;
+static void dtm_sdr_fn(struct work_struct *w);
+static DECLARE_DELAYED_WORK(dtm_sdr_work, dtm_sdr_fn);
+static void dtm_sdr_fn(struct work_struct *w)
+{
+	static const unsigned int after_ms[] = { 500, 1000, 1500 };
+
+	/*
+	 * (no dtm_on check: the first run comes before dtm_stop clears it, and returning there ended the chain -
+	 * the TV stayed in HDR10, 2026-12-13; a new mode 3 meanwhile replaces this packet with its own anyway)
+	 */
+	dtm_send_pkt(false);
+	if (dtm_sdr_tries < ARRAY_SIZE(after_ms))
+		schedule_delayed_work(&dtm_sdr_work, msecs_to_jiffies(after_ms[dtm_sdr_tries++]));
+}
+
+/* cat dtm_oetf_now: the VD1 OETF table as the hardware holds it (75 words read back), to check its scale */
+static int dtm_oetf_now_get(char *buf, const struct kernel_param *kp)
+{
+	int len = 0, i;
+
+	aml_write_vcbus(dtm_hdr2[0] + HDR2_OETF_ADDR, 0);
+	for (i = 0; i < (DTM_OE_X + 1) / 2 && len < PAGE_SIZE - 16; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%08x%c", aml_read_vcbus(dtm_hdr2[0] + HDR2_OETF_DATA),
+				 (i % 8) == 7 ? '\n' : ' ');
+	return len + scnprintf(buf + len, PAGE_SIZE - len, "\n");
+}
+static const struct kernel_param_ops dtm_oetf_now_ops = { .get = dtm_oetf_now_get };
+module_param_cb(dtm_oetf_now, &dtm_oetf_now_ops, NULL, 0400);
+
+/* dtm_lock held: mode 3's own parts on / off */
+static int dtm_hdr_on(void)
+{
+	int ret;
+
+	dtm_oetf_make(clamp(READ_ONCE(dtm_target), 100u, 10000u));
+	dtm_hdr_func = (void *)kallsyms_lookup_name("hdr_func");
+	dtm_oetf_rp.kp.addr = NULL;
+	dtm_oetf_rp.kp.flags = 0;
+	dtm_mtx_rp.kp.addr = NULL;
+	dtm_mtx_rp.kp.flags = 0;
+	dtm_hf_kp.addr = NULL;
+	dtm_hf_kp.flags = 0;
+	ret = register_kretprobe(&dtm_oetf_rp);
+	if (ret)
+		return ret;
+	ret = register_kretprobe(&dtm_mtx_rp);
+	if (ret)
+		goto no_mtx;
+	ret = register_kprobe(&dtm_hf_kp);
+	if (ret)
+		goto no_hf;
+	/* the HDMI driver's HDR packet function, by its address (two drivers have a hdmitx_set_drm_pkt) */
+	dtm_md_make(clamp(READ_ONCE(dtm_target), 100u, 10000u));
+	{
+		struct vinfo_s *vi = get_current_vinfo();
+
+		dtm_pkt_kp.addr = (vi && vi->vout_device) ? (kprobe_opcode_t *)vi->vout_device->fresh_tx_hdr_pkt : NULL;
+		dtm_pkt_kp.symbol_name = NULL;
+		dtm_pkt_kp.flags = 0;
+		dtm_pkt_on = dtm_pkt_kp.addr && !register_kprobe(&dtm_pkt_kp);
+		if (!dtm_pkt_on)
+			pr_warn(DRV_NAME ": dtm: no probe on the HDMI's HDR packet: SDR's may come back\n");
+	}
+	/* the stage as it is now: in the next vsync (dtm_alg; Amlogic's later setups bring their writes, ours follow) */
+	WRITE_ONCE(dtm_stage_pending, 1);
+	dtm_osd_have = -1;
+	dtm_osd_setup(true);	/* (applied by the next vsync's dtm_alg) */
+	schedule_delayed_work(&dtm_pkt_work, 0);
+	return 0;
+no_hf:
+	unregister_kretprobe(&dtm_mtx_rp);
+no_mtx:
+	unregister_kretprobe(&dtm_oetf_rp);
+	return ret;
+}
+
+static void dtm_hdr_off(void)
+{
+	cancel_delayed_work_sync(&dtm_pkt_work);
+	if (dtm_pkt_on) {
+		unregister_kprobe(&dtm_pkt_kp);
+		dtm_pkt_on = false;
+	}
+	unregister_kprobe(&dtm_hf_kp);
+	unregister_kretprobe(&dtm_mtx_rp);
+	unregister_kretprobe(&dtm_oetf_rp);
+	WRITE_ONCE(dtm_osd_want, -1);
+	/* SDR's packet now and again 0.5, 1.5, 3 s later (dtm_sdr_fn; dtm_on is not 3 any more by then) */
+	dtm_sdr_tries = 0;
+	schedule_delayed_work(&dtm_sdr_work, 0);
+}
+
 /* dtm_lock held */
 static void dtm_stop(void)
 {
 	if (!dtm_on)
 		return;
-	if (dtm_on == 1) {
+	if (dtm_on == 3 && dtm_osd_have == 1) {
+		/* the menus' planes back to bypass while our hook still runs in the vsync (a playing video) */
+		dtm_osd_setup(false);
+		msleep(120);
+		if (dtm_osd_have != 0)
+			pr_warn(DRV_NAME ": dtm: the menus' planes stay SDR -> HDR until amvecm's next setup\n");
+	}
+	if (DTM_MAPS(dtm_on)) {
 		if (dtm_reg && READ_ONCE(dtm_reg->pre_hdr10_tmo_alg) == dtm_alg)
 			WRITE_ONCE(dtm_reg->pre_hdr10_tmo_alg, dtm_stock_alg);
 		msleep(50);	/* a call already running ends within a vsync */
 		unregister_kprobe(&dtm_shown_kp);
 	}
+	if (dtm_on == 3)
+		dtm_hdr_off();
 	unregister_kprobe(&dtm_ready_kp);
 	flush_workqueue(dtm_wq);
 	dtm_on = 0;
@@ -308,7 +680,7 @@ static void dtm_stop(void)
 		dtm_frames, dtm_calls, dtm_matched, dtm_newest, dtm_stock);
 }
 
-/* dtm_lock held; mode 1 tone mapping, 2 measuring only */
+/* dtm_lock held; mode 1 tone mapping, 2 measuring only, 3 tone mapping with HDR10 output */
 static int dtm_start(int mode)
 {
 	unsigned long flags;
@@ -337,7 +709,7 @@ static int dtm_start(int mode)
 	dtm_shown_kp.flags = 0;
 	memset(dtm_hist, 0, sizeof(dtm_hist));
 	dtm_peak = dtm_smooth = dtm_avg = 0;
-	if (mode == 1) {
+	if (DTM_MAPS(mode)) {
 		ret = register_kprobe(&dtm_shown_kp);
 		if (ret) {
 			pr_warn(DRV_NAME ": dtm: no kprobe on amvecm_matrix_process (%d)\n", ret);
@@ -349,7 +721,7 @@ static int dtm_start(int mode)
 	ret = register_kprobe(&dtm_ready_kp);
 	if (ret) {
 		dtm_on = 0;
-		if (mode == 1)
+		if (DTM_MAPS(mode))
 			unregister_kprobe(&dtm_shown_kp);
 		pr_warn(DRV_NAME ": dtm: no kprobe on vdec_vframe_ready (%d)\n", ret);
 		return ret;
@@ -362,11 +734,21 @@ static int dtm_start(int mode)
 	if (dtm_stock_alg == dtm_alg)
 		dtm_stock_alg = NULL;
 	WRITE_ONCE(dtm_reg->pre_hdr10_tmo_alg, dtm_alg);
-	pr_info(DRV_NAME ": dtm on, target %u nits (stock algorithm %ps)\n", dtm_target, dtm_stock_alg);
+	if (mode == 3) {
+		ret = dtm_hdr_on();
+		if (ret) {
+			pr_warn(DRV_NAME ": dtm: no HDR10 output (%d)\n", ret);
+			dtm_on = 1;
+			dtm_stop();
+			return ret;
+		}
+	}
+	pr_info(DRV_NAME ": dtm on, target %u nits, %s output (stock algorithm %ps)\n", dtm_target,
+		mode == 3 ? "HDR10" : "SDR", dtm_stock_alg);
 	return 0;
 }
 
-/* /dev/dvfel write: "dtm 1 <target nits>", "dtm 2" (measuring only) or "dtm 0" */
+/* /dev/dvfel write: "dtm 1 <target nits>" (SDR out), "dtm 3 <target nits>" (HDR10 out), "dtm 2" (measuring only) or "dtm 0" */
 static ssize_t dvfel_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
 {
 	char buf[32];
@@ -379,11 +761,11 @@ static ssize_t dvfel_write(struct file *f, const char __user *ubuf, size_t len, 
 		return -EFAULT;
 	buf[len] = 0;
 	n = sscanf(buf, "dtm %d %u", &on, &nits);
-	if (n < 1 || on < 0 || on > 2 || (on == 1 && (n < 2 || nits < 100 || nits > 10000)))
+	if (n < 1 || on < 0 || on > 3 || (DTM_MAPS(on) && (n < 2 || nits < 100 || nits > 10000)))
 		return -EINVAL;
 	mutex_lock(&dtm_lock);
 	if (on) {
-		if (on == 1)
+		if (DTM_MAPS(on))
 			WRITE_ONCE(dtm_target, nits);
 		dtm_owner = f;
 		ret = dtm_start(on);
@@ -423,6 +805,10 @@ static void dtm_exit(void)
 	dtm_stop();
 	dtm_owner = NULL;
 	mutex_unlock(&dtm_lock);
+	/* (the works must not outlive the module: SDR's packet once more now if one was still due) */
+	cancel_delayed_work_sync(&dtm_pkt_work);
+	if (cancel_delayed_work_sync(&dtm_sdr_work))
+		dtm_send_pkt(false);
 	if (dtm_wq)
 		destroy_workqueue(dtm_wq);
 }
