@@ -962,6 +962,64 @@ static void dtm5_off(void)
 		dtm5_setups, dtm5_gain_writes, dtm5_l1_curves, dtm5_idle, dtm5_restore == 2 ? "" : ", stage left to amvecm");
 }
 
+/*
+ * HDR10+ films (modes 1 and 3) from their HDR10 base, as any HDR10 film (Tesseract VP's way): with HDR10+ content
+ * amvecm runs HDR10P_SDR and gives the OOTF its own curve from the dynamic metadata in hdr10_plus_process_update (our
+ * algorithm is never asked: 0 calls on the .60, 12-13). After that, in the same vsync queue: our gains, and ADPS_ALPHA1
+ * as HDR_SDR has it (0x0a6a0400 here; HDR10P_SDR's 0x062a0400 - its shifts - is the stage's only other difference,
+ * read back on the .60). Mode 3's tables and the menus' planes are driven from here too (dtm_alg's job otherwise).
+ */
+#define HDR2_ADPS_ALPHA1	0x2a
+#define DTM_ADPS_ALPHA1_HDR	0x0a6a0400
+static ulong dtm_h10p_calls, dtm_h10p_writes;
+module_param(dtm_h10p_calls, ulong, 0444);
+module_param(dtm_h10p_writes, ulong, 0444);
+static int dtm_h10p_use = 1;		/* 0: amvecm's own HDR10+ curve left */
+module_param(dtm_h10p_use, int, 0644);
+
+static int dtm_h10p_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	phys_addr_t key = READ_ONCE(dtm_shown);
+	u32 g[DTM_OE_X];
+	unsigned long flags;
+	int i, s, use = -1, m = READ_ONCE(dtm_on);
+
+	dtm_h10p_calls++;
+	if ((m != 1 && m != 3) || !READ_ONCE(dtm_h10p_use))
+		return 0;
+	dtm_stage_vsync();
+	dtm_osd_vsync();
+	spin_lock_irqsave(&dtm_tag_lock, flags);
+	for (i = 0; i < DTM_TAGS && key; i++)
+		if (dtm_tags[i].used && dtm_tags[i].key == key) {
+			use = i;
+			dtm_matched++;
+			break;
+		}
+	if (use < 0 && dtm_newest_i >= 0 && ktime_get_ns() - dtm_tags[dtm_newest_i].t < DTM_STALE_NS) {
+		use = dtm_newest_i;
+		dtm_newest++;
+	}
+	if (use >= 0)
+		memcpy(g, dtm_tags[use].gain, sizeof(g));
+	spin_unlock_irqrestore(&dtm_tag_lock, flags);
+	dtm_calls++;
+	if (use < 0) {
+		dtm_stock++;
+		return 0;	/* (nothing measured: amvecm's HDR10+ curve stays) */
+	}
+	for (s = 0; s < DTM_NSLICE; s++) {
+		if (s && !(aml_read_vcbus(dtm_hdr2[s]) & BIT(13)))
+			continue;
+		VSYNC_WR_MPEG_REG(dtm_hdr2[s] + HDR2_ADPS_ALPHA1, DTM_ADPS_ALPHA1_HDR);
+		dtm5_put_gains(s, g);
+	}
+	dtm_h10p_writes++;
+	return 0;
+}
+static struct kretprobe dtm_h10p_rp = { .kp.symbol_name = "hdr10_plus_process_update", .handler = dtm_h10p_ret, .maxactive = 4 };
+static bool dtm_h10p_on;
+
 /* dtm_lock held: mode 3's own parts on / off */
 static int dtm_hdr_on(void)
 {
@@ -1040,6 +1098,10 @@ static void dtm_stop(void)
 	if (DTM_MAPS(dtm_on)) {
 		if (dtm_reg && READ_ONCE(dtm_reg->pre_hdr10_tmo_alg) == dtm_alg)
 			WRITE_ONCE(dtm_reg->pre_hdr10_tmo_alg, dtm_stock_alg);
+		if (dtm_h10p_on) {
+			unregister_kretprobe(&dtm_h10p_rp);
+			dtm_h10p_on = false;
+		}
 		msleep(50);	/* a call already running ends within a vsync */
 		unregister_kprobe(&dtm_shown_kp);
 	}
@@ -1122,6 +1184,12 @@ static int dtm_start(int mode)
 	if (dtm_stock_alg == dtm_alg)
 		dtm_stock_alg = NULL;
 	WRITE_ONCE(dtm_reg->pre_hdr10_tmo_alg, dtm_alg);
+	dtm_h10p_calls = dtm_h10p_writes = 0;
+	dtm_h10p_rp.kp.addr = NULL;
+	dtm_h10p_rp.kp.flags = 0;
+	dtm_h10p_on = !register_kretprobe(&dtm_h10p_rp);
+	if (!dtm_h10p_on)
+		pr_warn(DRV_NAME ": dtm: no probe on hdr10_plus_process_update: HDR10+ keeps amvecm's curve\n");
 	if (mode == 3) {
 		ret = dtm_hdr_on();
 		if (ret) {
