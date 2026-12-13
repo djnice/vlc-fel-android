@@ -19,6 +19,8 @@
  *     (secure frames, no double-write copy) it hands the call to the stock algorithm.
  * Without HDR -> SDR conversion in the display path amvecm never asks, and nothing changes.
  * "dtm 2" only measures (a player's analyzer: dtm_hist, dtm_avg, dtm_peak), without the algorithm.
+ * "dtm 3 <nits>": HDR10 output; "dtm 5 <nits>": Dolby Vision through the box's Dolby core (HDR10 output), then our
+ * curve (see the mode 5 section below).
  */
 #include <linux/kprobes.h>
 #include <linux/mm.h>
@@ -33,8 +35,8 @@
 #include <linux/amlogic/media/vout/vinfo.h>
 #include <linux/amlogic/media/vout/vout_notify.h>
 
-/* tone mapping modes: 1 SDR output, 3 HDR10 output (2: measuring only) */
-#define DTM_MAPS(m)	((m) == 1 || (m) == 3)
+/* tone mapping modes: 1 SDR output, 3 HDR10 output, 5 after the Dolby core's HDR10 output (2: measuring only) */
+#define DTM_MAPS(m)	((m) == 1 || (m) == 3 || (m) == 5)
 struct matrix_s;
 
 #include "dvfel_dtm_pq.h"
@@ -108,6 +110,9 @@ static DECLARE_WORK(dtm_work, dtm_work_fn);
 static u32 dtm_prev[DTM_HIST];
 static bool dtm_have_prev;
 static u32 dtm_s;			/* smoothed scene peak, PQ Q16 */
+static u32 dtm_maxw;			/* the widest frame measured (an enhancement layer's are skipped) */
+static uint dtm_dv_src = 1000;		/* nits: the Dolby core's HDR10 target (the scene peak's ceiling in mode 5) */
+module_param(dtm_dv_src, uint, 0644);
 
 static u32 dtm_nits(u32 q)
 {
@@ -126,6 +131,11 @@ static void dtm_measure(const struct dtm_desc *d)
 	bool cut;
 	int i;
 
+	if (d->w * 3 < dtm_maxw * 2) {	/* a Dolby Vision enhancement layer's frame (FEL: 1080p beside the 4K base) */
+		dtm_skipped++;
+		return;
+	}
+	dtm_maxw = max(dtm_maxw, d->w);
 	if ((DTM_MAPS(dtm_on) && !target) || !pfn_valid(PHYS_PFN(d->y)) || !pfn_valid(PHYS_PFN(d->y + ylen - 1)) ||
 	    !pfn_valid(PHYS_PFN(d->uv)) || !pfn_valid(PHYS_PFN(d->uv + uvlen - 1)) ||
 	    codec_mm_video_tvp_enabled()) {
@@ -186,7 +196,14 @@ static void dtm_measure(const struct dtm_desc *d)
 	dtm_smooth = dtm_nits(dtm_s);
 	if (!DTM_MAPS(dtm_on))
 		return;	/* measuring only */
-	dtm_gains(g, dtm_x, dtm_pqx, dtm_s, clamp(target, 100u, 10000u));
+	if (dtm_on == 5) {
+		/* the Dolby core has already brought the scene down to its own HDR10 target */
+		u32 src = dtm_pq_from_lin(dtm_lin_from_nits(clamp(READ_ONCE(dtm_dv_src), 100u, 10000u)));
+
+		dtm_gains(g, dtm_x, dtm_pqx, min(dtm_s, src), clamp(target, 100u, 10000u));
+	} else {
+		dtm_gains(g, dtm_x, dtm_pqx, dtm_s, clamp(target, 100u, 10000u));
+	}
 
 	spin_lock_irqsave(&dtm_tag_lock, flags);
 	i = dtm_tag_next++ % DTM_TAGS;
@@ -526,9 +543,14 @@ static void dtm_md_make(u32 t)
  * The HDMI driver's HDR packet (vout_device->fresh_tx_hdr_pkt): amvecm sends SDR's right after ours and again and
  * again (a converted picture, an HDR sink) - while mode 3 runs, every caller's packet is ours (kprobe at its address)
  */
+static bool (*dtm_amdv_on)(void);
+static int (*dtm_amdv_mode)(void);
 static int dtm_pkt_pre(struct kprobe *kp, struct pt_regs *regs)
 {
-	if (READ_ONCE(dtm_on) == 3) {
+	int m = READ_ONCE(dtm_on);
+
+	/* (mode 5: the Dolby driver's HDR10 packet, while its HDR10 output runs: our target as MaxCLL / mastering peak) */
+	if (m == 3 || (m == 5 && dtm_amdv_on && dtm_amdv_on() && dtm_amdv_mode && dtm_amdv_mode() == 2)) {
 		if (regs->regs[0] != (unsigned long)&dtm_md_hdr)
 			dtm_pkt_rw++;
 		regs->regs[0] = (unsigned long)&dtm_md_hdr;
@@ -621,6 +643,231 @@ static int dtm_stage_regs_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops dtm_stage_regs_ops = { .get = dtm_stage_regs_get };
 module_param_cb(dtm_stage_regs, &dtm_stage_regs_ops, NULL, 0400);
 
+/*
+ * Dolby Vision hybrid (mode 5, "dtm 5 <nits>"): the box's Dolby core maps the film (its own metadata) to its HDR10
+ * output's target, and our curve maps that to the display's peak. Measured on the .60 (S928X, fw 261101, 12-13):
+ *   - core1 works before the scaler; VD1's HDR2 stage comes after it and before the VPP output (its CRC changes with
+ *     the stage, back to the same value with the stage bypassed); core3 then turns the IPT into the output.
+ *   - the stage gets the Dolby core's IPT (10-bit in the VPP; in HDR10 / SDR output I is limited, 64 + 876, as core3's
+ *     ipt_scale 0xdb0 says), and core3's d2c is Dolby's standard IPT -> L'M'S' (1.15).
+ *   - so the stage can run IPT -> L'M'S' (in matrix) -> PQ EOTF -> our gains (OOTF, max(L,M,S)) -> PQ OETF ->
+ *     L'M'S' -> IPT (out matrix) and core3, core2 (the menus) and the HDMI format stay Dolby's.
+ *   - L'M'S' -> IPT needs 4.455 / -4.851 in P's row, beyond the 13-bit (+-4) fields: the out matrix gives P / 2 and
+ *     T / 2 (as Amlogic's own lms2ipt_ncl2020) and the chroma gain stage doubles both (flat LUT, its 12-bit
+ *     normalisation); matrices only, this round trip read back within 1 / 255 of the stock picture.
+ *   - core3's registers cannot be changed from outside (the driver's writes are inlined and ours are not latched).
+ * Only while the Dolby core is on with HDR10 output (the Dune's "Dolby Vision -> HDR10" setting); otherwise nothing.
+ */
+#define DTM5_IN		0x02	/* MATRIXI_COEF00_01 .. */
+#define DTM5_IOFF	0x0a	/* MATRIXI_OFFSET0_1, 2, PRE_OFFSET0_1, 2 */
+#define DTM5_OOFF	0x16	/* MATRIXO_OFFSET0_1, 2, PRE_OFFSET0_1, 2 */
+#define DTM5_CG_OFFT	0x1c
+#define DTM5_CG_ADDR	0x22
+#define DTM5_CG_DATA	0x23
+#define DTM5_CG_COEF0	0x24
+#define DTM5_CG_COEF1	0x25
+#define DTM5_MI_EN	0x3b
+#define DTM5_MO_EN	0x3c
+#define DTM5_IN_SIG	((1196u << 16) | 100u)	/* our first in-matrix word: the stage is set up */
+/* rows L', M', S'; columns I (limited: 1024 / 876), P, T; 1024 = 1.0 */
+static const int dtm5_mi[9] = { 1196, 100, 210, 1196, -117, 136, 1196, 33, -692 };
+/* rows I (x 876 / 1023, + 64), P / 2, T / 2 */
+static const int dtm5_mo[9] = { 351, 350, 175, 2283, -2486, 203, 413, 183, -596 };
+static ulong dtm5_setups, dtm5_gain_writes, dtm5_idle;
+module_param(dtm5_setups, ulong, 0444);
+module_param(dtm5_gain_writes, ulong, 0444);
+module_param(dtm5_idle, ulong, 0444);	/* vsyncs with no Dolby HDR10 output */
+static int (*dtm_slice_mode)(void);
+static int dtm5_restore;		/* stop: the stage back to bypass in the next vsync (1 asked, 2 done) */
+static int dtm5_force;			/* start: the stage set up in the next vsync whatever it holds (a new target) */
+static u32 dtm5_gain[DTM_OE_X], dtm5_last[DTM_OE_X];
+
+static void dtm5_put_mtx(u32 a, const int *c)
+{
+	VSYNC_WR_MPEG_REG(a, ((u32)(c[0] & 0x1fff) << 16) | (c[1] & 0x1fff));
+	VSYNC_WR_MPEG_REG(a + 1, ((u32)(c[2] & 0x1fff) << 16) | (c[3] & 0x1fff));
+	VSYNC_WR_MPEG_REG(a + 2, ((u32)(c[4] & 0x1fff) << 16) | (c[5] & 0x1fff));
+	VSYNC_WR_MPEG_REG(a + 3, ((u32)(c[6] & 0x1fff) << 16) | (c[7] & 0x1fff));
+	VSYNC_WR_MPEG_REG(a + 4, c[8] & 0x1fff);
+}
+
+/* VD1 and the slices in use (S5: 1, 2 or 4) */
+static int dtm5_nslice(void)
+{
+	int m = dtm_slice_mode ? dtm_slice_mode() : 0;	/* enum: VD1_1SLICE 0, VD1_2SLICE 1, VD1_4SLICE 2 */
+
+	return m == 2 ? 4 : m == 1 ? 2 : 1;
+}
+
+static void dtm5_put_gains(int s, const u32 *g)
+{
+	u32 b = dtm_hdr2[s];
+	int i;
+
+	VSYNC_WR_MPEG_REG(b + HDR2_OGAIN_ADDR, 0);
+	for (i = 0; i < DTM_OE_X / 2; i++)
+		VSYNC_WR_MPEG_REG(b + HDR2_OGAIN_DATA, (g[2 * i + 1] << 16) | g[2 * i]);
+	VSYNC_WR_MPEG_REG(b + HDR2_OGAIN_DATA, g[DTM_OE_X - 1]);
+}
+
+/* the stage set up for the IPT round trip: Amlogic's HDR -> SDR chain (PQ EOTF, the OOTF index), then ours over it */
+static void dtm5_setup(int n)
+{
+	struct vinfo_s *vi = get_current_vinfo();
+	static const enum hdr_module_sel mod[DTM_NSLICE] = { VD1_HDR, S5_VD1_SLICE1, S5_VD1_SLICE2, S5_VD1_SLICE3 };
+	int s, k;
+
+	for (s = 0; s < n; s++) {
+		u32 b = dtm_hdr2[s];
+
+		dtm_hdr_func(mod[s], HDR_SDR, vi, NULL, VPP_TOP0);
+		dtm5_put_mtx(b + DTM5_IN, dtm5_mi);
+		VSYNC_WR_MPEG_REG(b + DTM5_IOFF, 0);
+		VSYNC_WR_MPEG_REG(b + DTM5_IOFF + 1, 0);
+		VSYNC_WR_MPEG_REG(b + DTM5_IOFF + 2, ((-64 & 0x1fff) << 16) | (-512 & 0x1fff));
+		VSYNC_WR_MPEG_REG(b + DTM5_IOFF + 3, -512 & 0x1fff);
+		VSYNC_WR_MPEG_REG(b + DTM5_MI_EN, 1);
+		dtm_put_oetf(s);
+		dtm_put_gamut_off(s);
+		dtm5_put_mtx(b + HDR2_MTXO, dtm5_mo);
+		VSYNC_WR_MPEG_REG(b + DTM5_OOFF, (64 << 16) | 512);
+		VSYNC_WR_MPEG_REG(b + DTM5_OOFF + 1, 512);
+		VSYNC_WR_MPEG_REG(b + DTM5_OOFF + 2, 0);
+		VSYNC_WR_MPEG_REG(b + DTM5_OOFF + 3, 0);
+		VSYNC_WR_MPEG_REG(b + DTM5_MO_EN, 1);
+		/* chroma gain x2 on P / 2, T / 2 (index: I's row; 0x3ff = 1.0 as Amlogic writes its LUTs; 12-bit norm.) */
+		VSYNC_WR_MPEG_REG(b + DTM5_CG_OFFT, (512 << 16) | 512);
+		VSYNC_WR_MPEG_REG(b + DTM5_CG_COEF0, ((350 << 2) << 16) | (351 << 2));
+		VSYNC_WR_MPEG_REG(b + DTM5_CG_COEF1, (0x1000 << 16) | (175 << 2));
+		VSYNC_WR_MPEG_REG(b + DTM5_CG_ADDR, 0);
+		for (k = 0; k < 32; k++)
+			VSYNC_WR_MPEG_REG(b + DTM5_CG_DATA, (0x7ff << 16) | 0x7ff);
+		VSYNC_WR_MPEG_REG(b + DTM5_CG_DATA, 0x7ff);
+		VSYNC_WR_MPEG_REG_BITS(b, 0, 12, 1);	/* chroma gain indexed by "Y" (here I) */
+		VSYNC_WR_MPEG_REG_BITS(b, 1, 0, 1);	/* chroma gain on */
+		dtm5_put_gains(s, dtm5_gain);
+	}
+	dtm5_setups++;
+}
+
+/* vsync, after amvecm's step: the stage kept ours, the gains of the frame going up */
+static int dtm5_vs_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	static int nslice_set;
+	phys_addr_t key = READ_ONCE(dtm_shown);
+	unsigned long flags;
+	int s, n, use = -1;
+
+	if (READ_ONCE(dtm5_restore)) {
+		struct vinfo_s *vi = get_current_vinfo();
+		static const enum hdr_module_sel mod[DTM_NSLICE] = { VD1_HDR, S5_VD1_SLICE1, S5_VD1_SLICE2, S5_VD1_SLICE3 };
+
+		/* (2: done - nothing more until the probe is gone: the next vsync would set the stage up again) */
+		if (READ_ONCE(dtm5_restore) == 2)
+			return 0;
+		for (s = 0; s < max(nslice_set, 1); s++)
+			if (aml_read_vcbus(dtm_hdr2[s] + DTM5_IN) == DTM5_IN_SIG)
+				dtm_hdr_func(mod[s], HDR_BYPASS, vi, NULL, VPP_TOP0);
+		nslice_set = 0;
+		WRITE_ONCE(dtm5_restore, 2);
+		return 0;
+	}
+	if (READ_ONCE(dtm_on) != 5 || !dtm_hdr_func)
+		return 0;
+	if (!dtm_amdv_on || !dtm_amdv_on() || !dtm_amdv_mode || dtm_amdv_mode() != 2) {	/* AMDV_OUTPUT_MODE_HDR10 */
+		dtm5_idle++;
+		return 0;
+	}
+	/* the gains of the frame on screen (else the newest ones) */
+	spin_lock_irqsave(&dtm_tag_lock, flags);
+	for (s = 0; s < DTM_TAGS && key; s++)
+		if (dtm_tags[s].used && dtm_tags[s].key == key) {
+			use = s;
+			break;
+		}
+	if (use >= 0)
+		dtm_matched++;
+	else if (dtm_newest_i >= 0 && ktime_get_ns() - dtm_tags[dtm_newest_i].t < DTM_STALE_NS) {
+		use = dtm_newest_i;
+		dtm_newest++;
+	}
+	if (use >= 0)
+		memcpy(dtm5_gain, dtm_tags[use].gain, sizeof(dtm5_gain));
+	spin_unlock_irqrestore(&dtm_tag_lock, flags);
+	dtm_calls++;
+	n = dtm5_nslice();
+	/* the Dolby driver and amvecm put the stage back to bypass at their own set-ups: ours again whenever it is not */
+	if (READ_ONCE(dtm5_force) || n != nslice_set || aml_read_vcbus(dtm_hdr2[0] + DTM5_IN) != DTM5_IN_SIG) {
+		WRITE_ONCE(dtm5_force, 0);
+		dtm5_setup(n);
+		nslice_set = n;
+		memcpy(dtm5_last, dtm5_gain, sizeof(dtm5_last));
+		return 0;
+	}
+	if (!memcmp(dtm5_last, dtm5_gain, sizeof(dtm5_last)))
+		return 0;
+	for (s = 0; s < n; s++)
+		dtm5_put_gains(s, dtm5_gain);
+	memcpy(dtm5_last, dtm5_gain, sizeof(dtm5_last));
+	dtm5_gain_writes++;
+	return 0;
+}
+static struct kretprobe dtm5_vs_rp = { .kp.symbol_name = "amvecm_matrix_process", .handler = dtm5_vs_ret, .maxactive = 4 };
+
+/* dtm_lock held */
+static int dtm5_on(void)
+{
+	u32 t = clamp(READ_ONCE(dtm_target), 100u, 10000u);
+	int ret;
+
+	dtm_hdr_func = (void *)kallsyms_lookup_name("hdr_func");
+	dtm_amdv_on = (void *)kallsyms_lookup_name("is_amdv_on");
+	dtm_amdv_mode = (void *)kallsyms_lookup_name("get_amdv_target_mode");
+	dtm_slice_mode = (void *)kallsyms_lookup_name("get_s5_slice_mode");
+	if (!dtm_hdr_func || !dtm_amdv_on || !dtm_amdv_mode)
+		return -ENOENT;
+	dtm_oetf_make(t);
+	/* until the first measurement: the curve from the Dolby target to ours */
+	dtm_gains(dtm5_gain, dtm_x, dtm_pqx, dtm_pq_from_lin(dtm_lin_from_nits(clamp(READ_ONCE(dtm_dv_src), 100u, 10000u))), t);
+	dtm5_restore = 0;
+	dtm5_force = 1;
+	dtm5_setups = dtm5_gain_writes = dtm5_idle = 0;
+	dtm_md_make(t);
+	{
+		struct vinfo_s *vi = get_current_vinfo();
+
+		dtm_pkt_kp.addr = (vi && vi->vout_device) ? (kprobe_opcode_t *)vi->vout_device->fresh_tx_hdr_pkt : NULL;
+		dtm_pkt_kp.symbol_name = NULL;
+		dtm_pkt_kp.flags = 0;
+		dtm_pkt_on = dtm_pkt_kp.addr && !register_kprobe(&dtm_pkt_kp);
+	}
+	dtm5_vs_rp.kp.addr = NULL;
+	dtm5_vs_rp.kp.flags = 0;
+	ret = register_kretprobe(&dtm5_vs_rp);
+	if (ret && dtm_pkt_on) {
+		unregister_kprobe(&dtm_pkt_kp);
+		dtm_pkt_on = false;
+	}
+	return ret;
+}
+
+static void dtm5_off(void)
+{
+	int i;
+
+	/* the stage back to bypass in a vsync (a stopped video: amvecm's next set-up does it) */
+	WRITE_ONCE(dtm5_restore, 1);
+	for (i = 0; i < 10 && READ_ONCE(dtm5_restore) != 2; i++)
+		msleep(20);
+	unregister_kretprobe(&dtm5_vs_rp);
+	if (dtm_pkt_on) {
+		unregister_kprobe(&dtm_pkt_kp);
+		dtm_pkt_on = false;
+	}
+	pr_info(DRV_NAME ": dtm 5 off: %lu set-ups, %lu gain writes, %lu vsyncs without Dolby HDR10%s\n",
+		dtm5_setups, dtm5_gain_writes, dtm5_idle, dtm5_restore == 2 ? "" : ", stage left to amvecm");
+}
+
 /* dtm_lock held: mode 3's own parts on / off */
 static int dtm_hdr_on(void)
 {
@@ -704,6 +951,8 @@ static void dtm_stop(void)
 	}
 	if (dtm_on == 3)
 		dtm_hdr_off();
+	if (dtm_on == 5)
+		dtm5_off();
 	unregister_kprobe(&dtm_ready_kp);
 	flush_workqueue(dtm_wq);
 	dtm_on = 0;
@@ -730,6 +979,7 @@ static int dtm_start(int mode)
 	dtm_newest_i = -1;
 	spin_unlock_irqrestore(&dtm_tag_lock, flags);
 	dtm_have_prev = false;
+	dtm_maxw = 0;
 	dtm_frames = dtm_cuts = dtm_skipped = dtm_dropped = 0;
 	dtm_calls = dtm_matched = dtm_newest = dtm_stock = 0;
 	dtm_shown = 0;
@@ -761,6 +1011,19 @@ static int dtm_start(int mode)
 		pr_info(DRV_NAME ": dtm measuring only\n");
 		return 0;
 	}
+	if (mode == 5) {
+		ret = dtm5_on();
+		if (ret) {
+			pr_warn(DRV_NAME ": dtm: no Dolby Vision hybrid (%d)\n", ret);
+			dtm_on = 2;	/* (dtm_stop: the probes off, nothing of mode 3's or 5's) */
+			unregister_kprobe(&dtm_shown_kp);
+			dtm_stop();
+			return ret;
+		}
+		pr_info(DRV_NAME ": dtm on, target %u nits, after the Dolby core's HDR10 output (its target %u nits)\n",
+			dtm_target, dtm_dv_src);
+		return 0;
+	}
 	dtm_stock_alg = READ_ONCE(dtm_reg->pre_hdr10_tmo_alg);
 	if (dtm_stock_alg == dtm_alg)
 		dtm_stock_alg = NULL;
@@ -779,7 +1042,10 @@ static int dtm_start(int mode)
 	return 0;
 }
 
-/* /dev/dvfel write: "dtm 1 <target nits>" (SDR out), "dtm 3 <target nits>" (HDR10 out), "dtm 2" (measuring only) or "dtm 0" */
+/*
+ * /dev/dvfel write: "dtm 1 <target nits>" (SDR out), "dtm 3 <target nits>" (HDR10 out), "dtm 5 <target nits>" (Dolby
+ * Vision via the Dolby core's HDR10 output), "dtm 2" (measuring only) or "dtm 0"
+ */
 static ssize_t dvfel_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
 {
 	char buf[32];
@@ -792,7 +1058,7 @@ static ssize_t dvfel_write(struct file *f, const char __user *ubuf, size_t len, 
 		return -EFAULT;
 	buf[len] = 0;
 	n = sscanf(buf, "dtm %d %u", &on, &nits);
-	if (n < 1 || on < 0 || on > 3 || (DTM_MAPS(on) && (n < 2 || nits < 100 || nits > 10000)))
+	if (n < 1 || on < 0 || on > 5 || on == 4 || (DTM_MAPS(on) && (n < 2 || nits < 100 || nits > 10000)))
 		return -EINVAL;
 	mutex_lock(&dtm_lock);
 	if (on) {
