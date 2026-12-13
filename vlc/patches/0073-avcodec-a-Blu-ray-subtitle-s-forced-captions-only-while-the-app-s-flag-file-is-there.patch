@@ -1,0 +1,106 @@
+From 2f502ab4320e67d4b0b1675f42a8c2eecc563619 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Thu, 10 Dec 2026 09:32:43 +0000
+Subject: [PATCH] avcodec: a Blu-ray subtitle's forced captions only, while the
+ app's flag file is there
+
+A Blu-ray subtitle track (PGS) can carry its forced captions - a sign,
+a line in another language - flagged inside the full track, with no
+track of their own (a film's remux of its disc: Dances with Wolves).
+libavcodec marks each such caption (AV_SUBTITLE_FLAG_FORCED); its
+forced_subs_only option holds for the whole decoder, set when it opens.
+
+While the app's files/subforced is there (/data/data/<package>/files,
+the package name from /proc/self/cmdline as the audiotrack's
+files/audioout), only the forced captions of a PGS track are drawn; the
+file is looked at at each caption, so the player switches between a
+track's "forced only" and full entries while it plays.
+
+Message-Id: <20261210-avcodec-pgs-forced-only@djnice>
+---
+ modules/codec/avcodec/subtitle.c | 43 ++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/modules/codec/avcodec/subtitle.c b/modules/codec/avcodec/subtitle.c
+index 07f4b68790..607b7f1237 100644
+--- a/modules/codec/avcodec/subtitle.c
++++ b/modules/codec/avcodec/subtitle.c
+@@ -28,6 +28,9 @@
+ # include "config.h"
+ #endif
+ #include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
+ 
+ #include <vlc_common.h>
+ #include <vlc_codec.h>
+@@ -42,8 +45,41 @@ struct decoder_sys_t {
+     AVCodecContext *p_context;
+     const AVCodec  *p_codec;
+     bool b_need_ephemer; /* Does the format need the ephemer flag (no end time set) */
++    /* a Blu-ray subtitle's (PGS): the flag file that says "its forced captions only" (empty: none) */
++    char psz_forced[192];
+ };
+ 
++/*
++ * A Blu-ray subtitle track can carry its forced captions (a sign, a line in
++ * another language) flagged inside the full track: while the app's
++ * files/subforced is there (the package name from /proc/self/cmdline, as
++ * the audiotrack's files/audioout), only those are shown - the player's
++ * "<language> - forced only" entry. Looked at at each caption: switched
++ * while playing, no reopening of the film.
++ */
++static void ForcedFlagPath(decoder_sys_t *sys)
++{
++    char psz_pkg[128] = "";
++    sys->psz_forced[0] = 0;
++    FILE *f = fopen("/proc/self/cmdline", "r");
++    if (!f)
++        return;
++    size_t n = fread(psz_pkg, 1, sizeof(psz_pkg) - 1, f);
++    fclose(f);
++    psz_pkg[n] = 0;
++    char *psz_colon = strchr(psz_pkg, ':'); /* a service process */
++    if (psz_colon)
++        *psz_colon = 0;
++    if (psz_pkg[0] == 0 || strchr(psz_pkg, '/') != NULL)
++        return;
++    snprintf(sys->psz_forced, sizeof(sys->psz_forced), "/data/data/%s/files/subforced", psz_pkg);
++}
++
++static bool ForcedOnly(const decoder_sys_t *sys)
++{
++    return sys->psz_forced[0] && access(sys->psz_forced, F_OK) == 0;
++}
++
+ static subpicture_t *ConvertSubtitle(decoder_t *, AVSubtitle *, vlc_tick_t pts,
+                                      AVCodecContext *avctx);
+ static int  DecodeSubtitle(decoder_t *, block_t *);
+@@ -85,6 +121,9 @@ int InitSubtitleDec(vlc_object_t *obj)
+     sys->p_context = context;
+     sys->p_codec = codec;
+     sys->b_need_ephemer = codec->id == AV_CODEC_ID_HDMV_PGS_SUBTITLE;
++    sys->psz_forced[0] = 0;
++    if (codec->id == AV_CODEC_ID_HDMV_PGS_SUBTITLE)
++        ForcedFlagPath(sys);
+ 
+     /* */
+     context->extradata_size = 0;
+@@ -314,9 +353,13 @@ static subpicture_t *ConvertSubtitle(decoder_t *dec, AVSubtitle *ffsub, vlc_tick
+     }
+ 
+     subpicture_region_t **region_next = &spu->p_region;
++    /* the forced captions only: the others not drawn (an empty one clears) */
++    const bool forced_only = ForcedOnly(dec->p_sys);
+ 
+     for (unsigned i = 0; i < ffsub->num_rects; i++) {
+         AVSubtitleRect *rec = ffsub->rects[i];
++        if (forced_only && !(rec->flags & AV_SUBTITLE_FLAG_FORCED))
++            continue;
+ 
+         //msg_Err(dec, "SUBS RECT[%d]: %dx%d @%dx%d",
+         //         i, rec->w, rec->h, rec->x, rec->y);
+-- 
+2.47.3
+

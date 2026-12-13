@@ -1,0 +1,110 @@
+From 74fda578267b80f587dd2556864a81ae0058bc6c Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Wed, 9 Dec 2026 15:23:30 +0000
+Subject: [PATCH] contrib: bluray: Android before 7, the JRE's libraries loaded
+ before the VM
+
+Android's linker before 7 does not look for a library's DT_NEEDED next to
+it (no $ORIGIN): the VM's System.loadLibrary of libnio.so failed with
+"library libnet.so not found" and the VM exited the whole process (the
+player's, libbluray runs the VM in it) - BD-J menus could not run on
+Android 6 (an RTD1295 Zappiti).
+
+Before the VM starts, the JRE's libraries (JAVA_HOME/lib/*.so) are loaded
+again and again until no more load: each finds its dependencies already
+loaded, and the VM's own loading of them finds them there.
+
+Message-Id: <20261209-contrib-bluray-android6-jre@djnice>
+---
+ .../src/bluray/libbluray-android6-jre.patch   | 66 +++++++++++++++++++
+ contrib/src/bluray/rules.mak                  |  1 +
+ 2 files changed, 67 insertions(+)
+ create mode 100644 contrib/src/bluray/libbluray-android6-jre.patch
+
+diff --git a/contrib/src/bluray/libbluray-android6-jre.patch b/contrib/src/bluray/libbluray-android6-jre.patch
+new file mode 100644
+index 0000000000..a6ddb700ce
+--- /dev/null
++++ b/contrib/src/bluray/libbluray-android6-jre.patch
+@@ -0,0 +1,66 @@
++--- a/src/libbluray/bdj/bdj.c	2026-12-09 15:23:30.159760267 +0000
+++++ b/src/libbluray/bdj/bdj.c	2026-12-09 15:23:30.162387226 +0000
++@@ -910,6 +910,53 @@
++ };
++ static const size_t num_java_base_exports = sizeof(java_base_exports) / sizeof(java_base_exports[0]);
++ 
+++
+++#ifdef __ANDROID__
+++#include <dirent.h>
+++#include <dlfcn.h>
+++/* Android before 7: a library's DT_NEEDED is not looked for next to it (no $ORIGIN) - the JRE's libraries (JAVA_HOME/lib)
+++ * loaded here first, again and again until no more load, so each finds its dependencies loaded when the VM opens it */
+++static void _android_preload_jre(const char *java_home)
+++{
+++    if (!java_home || !*java_home)
+++        return;
+++    char *dir = str_printf("%s/lib", java_home);
+++    if (!dir)
+++        return;
+++    int total = 0;
+++    for (int pass = 0; pass < 10; pass++) {
+++        int loaded = 0, left = 0;
+++        DIR *d = opendir(dir);
+++        if (!d)
+++            break;
+++        struct dirent *e;
+++        while ((e = readdir(d)) != NULL) {
+++            size_t n = strlen(e->d_name);
+++            if (n < 4 || strcmp(e->d_name + n - 3, ".so"))
+++                continue;
+++            char *path = str_printf("%s/%s", dir, e->d_name);
+++            if (!path)
+++                continue;
+++            if (dlopen(path, RTLD_NOW | RTLD_NOLOAD)) {
+++                free(path);
+++                continue;
+++            }
+++            if (dlopen(path, RTLD_NOW | RTLD_GLOBAL))
+++                loaded++;
+++            else
+++                left++;
+++            free(path);
+++        }
+++        closedir(d);
+++        total += loaded;
+++        if (!left || !loaded)
+++            break;
+++    }
+++    BD_DEBUG(DBG_BDJ, "Android: %d JRE libraries loaded before the VM\n", total);
+++    free(dir);
+++}
+++#endif
+++
++ static int _create_jvm(void *jvm_lib, const char *java_home, BDJ_CONFIG *cfg,
++                        JNIEnv **env, JavaVM **jvm)
++ {
++@@ -1081,6 +1128,9 @@
++ 
++     JNIEnv* env = NULL;
++     JavaVM *jvm = NULL;
+++#ifdef __ANDROID__
+++    _android_preload_jre(java_home ? java_home : (cfg->java_home ? cfg->java_home : getenv("JAVA_HOME")));
+++#endif
++     if (!_find_jvm(jvm_lib, &env, &jvm) &&
++         !_create_jvm(jvm_lib, java_home, cfg, &env, &jvm)) {
++ 
+diff --git a/contrib/src/bluray/rules.mak b/contrib/src/bluray/rules.mak
+index e78e6c3e8b..a348063b60 100644
+--- a/contrib/src/bluray/rules.mak
++++ b/contrib/src/bluray/rules.mak
+@@ -47,6 +47,7 @@ $(TARBALLS)/libbluray-$(BLURAY_VERSION).tar.xz:
+ bluray: libbluray-$(BLURAY_VERSION).tar.xz .sum-bluray
+ 	$(UNPACK)
+ 	$(APPLY) $(SRC)/bluray/libbluray-samurihl.patch
++	$(APPLY) $(SRC)/bluray/libbluray-android6-jre.patch
+ 	$(MOVE)
+ 
+ .bluray: bluray crossfile.meson
+-- 
+2.47.3
+

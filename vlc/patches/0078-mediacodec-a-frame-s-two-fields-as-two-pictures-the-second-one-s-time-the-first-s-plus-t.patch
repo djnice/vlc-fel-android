@@ -1,0 +1,121 @@
+From 4bbb65ad84a52d445d3c6b492a9452955b3150b3 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Sun, 13 Dec 2026 10:27:06 +0000
+Subject: [PATCH] mediacodec: a frame's two fields as two pictures, the second
+ one's time the first's plus the field
+
+A decoder that gives a frame's two fields as two pictures - Amlogic's
+Codec2 VC-1 and MPEG-2 decoders with a 1080i stream (Android 12+, the
+Homatics firmware) - gave each of them a time of the timestamp fifo,
+which has one time a frame: the times ran twice as fast, the fifo ran
+empty and the decoder's own dts-ordered times came: half the pictures
+dropped late, the rest out of step (a 1080i25 VC-1 stuttered, a
+1080i29.97 one too).
+
+A picture whose own time is the last one's plus half the frame (by the
+stream's frame rate, 2 ms either way) is that frame's second field: its
+date is the first's plus the field, it takes nothing of the fifo. A 50p
+stream's pictures are a whole frame apart: none of this.
+
+Message-Id: <20261213-mediacodec-fields-as-pictures@djnice>
+---
+ modules/codec/omxil/mediacodec.c | 45 +++++++++++++++++++++++++++++---
+ 1 file changed, 42 insertions(+), 3 deletions(-)
+
+diff --git a/modules/codec/omxil/mediacodec.c b/modules/codec/omxil/mediacodec.c
+index 2a3a857b4a..d355373483 100644
+--- a/modules/codec/omxil/mediacodec.c
++++ b/modules/codec/omxil/mediacodec.c
+@@ -677,6 +677,12 @@ struct decoder_sys_t
+             size_t i_hdr10plus_sei;
+             unsigned i_hdr10plus_repeated;
+             int i_dovi_mc_profile; /* its profile constant for the stream */
++            /* a frame's two fields as two pictures: the last picture's
++             * decoder time and date, and whether it was a second field */
++            vlc_tick_t i_field_prev_ts;
++            vlc_tick_t i_field_prev_date;
++            bool b_field_second;
++            bool b_fields_seen;
+             /* the player's information panel: the live level 1 (DoviInfo) */
+             char *psz_dvinfo; /* <app files>/ */
+             vlc_tick_t i_dvinfo_check, i_dvinfo_write;
+@@ -1412,6 +1418,8 @@ static int OpenDecoder(vlc_object_t *p_this, pf_MediaCodecApi_init pf_init)
+         p_sys->pf_process_output = Video_ProcessOutput;
+ 
+         p_sys->video.timestamp_fifo = timestamp_FifoNew(32);
++        p_sys->video.i_field_prev_ts = VLC_TICK_INVALID;
++        p_sys->video.b_field_second = false;
+         if (!p_sys->video.timestamp_fifo)
+             goto bailout;
+ 
+@@ -1717,7 +1725,30 @@ static int Video_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
+          * overwrite it with the corresponding dts. Call FifoGet
+          * first in order to avoid a gap if buffers are released
+          * due to an invalid format or a preroll */
+-        int64_t forced_ts = timestamp_FifoGet(p_sys->video.timestamp_fifo);
++        /* A decoder that gives a frame's two fields as two pictures
++         * (Amlogic's Codec2 VC-1 / MPEG-2 decoders, 1080i on Android 12+):
++         * the second one's own time is the first's plus half the frame. It
++         * takes nothing of the timestamp fifo, which has one time a frame -
++         * taken twice, the pictures' times ran twice as fast, then the fifo
++         * was empty and the decoder's dts-ordered times came: half the
++         * pictures dropped late, the rest out of step. Its date: the
++         * first's plus the field. A 50p stream's pictures are a whole frame
++         * apart: not this */
++        const vlc_tick_t i_frame_dur =
++            p_dec->fmt_in.video.i_frame_rate > 0 && p_dec->fmt_in.video.i_frame_rate_base > 0
++            ? CLOCK_FREQ * p_dec->fmt_in.video.i_frame_rate_base / p_dec->fmt_in.video.i_frame_rate : 0;
++        const vlc_tick_t i_field_d = p_out->buf.i_ts - p_sys->video.i_field_prev_ts;
++        const bool b_second_field = i_frame_dur > 0 && !p_sys->video.b_field_second
++            && p_sys->video.i_field_prev_ts != VLC_TICK_INVALID
++            && i_field_d > 0 && llabs(i_field_d - i_frame_dur / 2) <= VLC_TICK_FROM_MS(2);
++        if (b_second_field && !p_sys->video.b_fields_seen)
++        {
++            p_sys->video.b_fields_seen = true;
++            msg_Info(p_dec, "the decoder gives the fields as pictures: the second one's time is the first's + %"PRId64" us",
++                     i_field_d);
++        }
++        int64_t forced_ts = b_second_field ? VLC_TICK_INVALID
++                          : timestamp_FifoGet(p_sys->video.timestamp_fifo);
+ 
+         if (!p_sys->b_has_format) {
+             msg_Warn(p_dec, "Buffers returned before output format is set, dropping frame");
+@@ -1740,10 +1771,15 @@ static int Video_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
+             return p_sys->api.release_out(&p_sys->api, p_out->buf.i_index, false);
+         }
+ 
+-        if (forced_ts == VLC_TICK_INVALID)
++        if (b_second_field)
++            p_pic->date = p_sys->video.i_field_prev_date + i_field_d;
++        else if (forced_ts == VLC_TICK_INVALID)
+             p_pic->date = p_out->buf.i_ts;
+         else
+             p_pic->date = forced_ts;
++        p_sys->video.b_field_second = b_second_field;
++        p_sys->video.i_field_prev_ts = p_out->buf.i_ts;
++        p_sys->video.i_field_prev_date = p_pic->date;
+         /* FEL composition with a lead time: the picture is presented (and
+          * released to the display) that many vsyncs early, the kernel
+          * module holds the composed frame back to its time */
+@@ -1793,7 +1829,8 @@ static int Video_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
+         }
+         p_sys->video.release_lead[p_out->buf.i_index % DVINFO_RING] = i_lead;
+         /* (the decoder core compares the end of a preroll with date + this) */
+-        p_dec->i_picture_date_lead = (forced_ts == VLC_TICK_INVALID ? p_out->buf.i_ts : forced_ts) - p_pic->date;
++        p_dec->i_picture_date_lead = (b_second_field ? p_sys->video.i_field_prev_date
++            : forced_ts == VLC_TICK_INVALID ? p_out->buf.i_ts : forced_ts) - p_pic->date;
+         p_pic->b_progressive = true;
+         /* the first picture after a preroll (the ones before it were dropped
+          * above, by their time): forced, the decoder core compares its own
+@@ -3607,6 +3644,8 @@ static void Video_OnFlush(decoder_t *p_dec)
+     decoder_sys_t *p_sys = p_dec->p_sys;
+ 
+     timestamp_FifoEmpty(p_sys->video.timestamp_fifo);
++    p_sys->video.i_field_prev_ts = VLC_TICK_INVALID;
++    p_sys->video.b_field_second = false;
+     /* a seek: the HDR10+ metadata of before it is not repeated (the key frame
+      * decoding starts at has its own) */
+     free(p_sys->video.p_hdr10plus_sei);
+-- 
+2.47.3
+

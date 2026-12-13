@@ -1,0 +1,291 @@
+From a795554ac2a5560934b072c95799fc5d379af050 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Wed, 9 Dec 2026 15:04:15 +0000
+Subject: [PATCH] bluray: a network share's Blu-ray folder read through VLC's
+ access
+
+A Blu-ray folder opens from a local path only: libbluray reads its files
+and lists its folders itself. On a box that cannot mount a NAS's share
+(an RTD1295's kernel has SMB1 only, the NAS SMB2/3) a folder's menu could
+not be played.
+
+bluray://<scheme>://host/...: the folder's files opened with
+vlc_stream_NewURL and its folders listed with vlc_stream_ReadDir, given
+to libbluray by bd_open_files - the access's options (the share's login)
+inherited from the input.
+
+Message-Id: <20261209-bluray-netdisc@djnice>
+---
+ modules/access/bluray.c | 228 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 228 insertions(+)
+
+diff --git a/modules/access/bluray.c b/modules/access/bluray.c
+index 6ec483c2a9..46d4896cdc 100644
+--- a/modules/access/bluray.c
++++ b/modules/access/bluray.c
+@@ -64,6 +64,7 @@
+ #include <libbluray/meta_data.h>
+ #include <libbluray/overlay.h>
+ #include <libbluray/clpi_data.h>
++#include <libbluray/filesystem.h>
+ 
+ /*****************************************************************************
+  * Module descriptor
+@@ -219,6 +220,9 @@ struct  demux_sys_t
+ 
+     /* Used to store bluray disc path */
+     char                *psz_bd_path;
++
++    /* a network share's folder read through VLC's access (bd_open_files) */
++    void                *p_netdisc;
+ };
+ 
+ /*
+@@ -741,6 +745,209 @@ bailout:
+ /*****************************************************************************
+  * blurayOpen: module init function
+  *****************************************************************************/
++
++/*****************************************************************************
++ * A Blu-ray folder of a network share: its files and folders through VLC's
++ * access (vlc_stream_NewURL / vlc_stream_ReadDir), for bd_open_files
++ *****************************************************************************/
++typedef struct
++{
++    demux_t *p_demux;
++    char    *psz_base;  /* the folder's URL, no '/' at its end */
++} netdisc_t;
++
++typedef struct
++{
++    stream_t *s;
++    uint64_t  i_size;
++    bool      b_eof;
++} netfile_t;
++
++static char *netdisc_url(netdisc_t *d, const char *rel)
++{
++    char *url;
++    while (*rel == '/')
++        rel++;
++    if (asprintf(&url, "%s/%s", d->psz_base, rel) < 0)
++        return NULL;
++    return url;
++}
++
++static void netfile_close(BD_FILE_H *f)
++{
++    netfile_t *n = f->internal;
++    vlc_stream_Delete(n->s);
++    free(n);
++    free(f);
++}
++
++static int64_t netfile_tell(BD_FILE_H *f)
++{
++    return vlc_stream_Tell(((netfile_t *)f->internal)->s);
++}
++
++static int64_t netfile_seek(BD_FILE_H *f, int64_t offset, int32_t origin)
++{
++    netfile_t *n = f->internal;
++    int64_t pos;
++    switch (origin)
++    {
++        case SEEK_CUR: pos = (int64_t)vlc_stream_Tell(n->s) + offset; break;
++        case SEEK_END: pos = (int64_t)n->i_size + offset; break;
++        default:       pos = offset; break;
++    }
++    if (pos < 0 || vlc_stream_Seek(n->s, pos) != VLC_SUCCESS)
++        return -1;
++    n->b_eof = false;
++    return pos;
++}
++
++static int netfile_eof(BD_FILE_H *f)
++{
++    netfile_t *n = f->internal;
++    return n->b_eof || vlc_stream_Tell(n->s) >= n->i_size;
++}
++
++static int64_t netfile_read(BD_FILE_H *f, uint8_t *buf, int64_t size)
++{
++    netfile_t *n = f->internal;
++    if (size <= 0)
++        return 0;
++    ssize_t got = vlc_stream_Read(n->s, buf, size);
++    if (got <= 0)
++    {
++        n->b_eof = true;
++        return got < 0 ? -1 : 0;
++    }
++    return got;
++}
++
++static int64_t netfile_write(BD_FILE_H *f, const uint8_t *buf, int64_t size)
++{
++    VLC_UNUSED(f); VLC_UNUSED(buf); VLC_UNUSED(size);
++    return -1;
++}
++
++static BD_FILE_H *netdisc_open_file(void *handle, const char *rel)
++{
++    netdisc_t *d = handle;
++    char *url = netdisc_url(d, rel);
++    if (!url)
++        return NULL;
++    stream_t *s = vlc_stream_NewURL(VLC_OBJECT(d->p_demux), url);
++    free(url);
++    if (!s)
++        return NULL;
++    BD_FILE_H *f = calloc(1, sizeof(*f));
++    netfile_t *n = calloc(1, sizeof(*n));
++    if (!f || !n)
++    {
++        free(f);
++        free(n);
++        vlc_stream_Delete(s);
++        return NULL;
++    }
++    n->s = s;
++    if (vlc_stream_GetSize(s, &n->i_size) != VLC_SUCCESS)
++        n->i_size = UINT64_MAX;
++    f->internal = n;
++    f->close = netfile_close;
++    f->seek = netfile_seek;
++    f->tell = netfile_tell;
++    f->eof = netfile_eof;
++    f->read = netfile_read;
++    f->write = netfile_write;
++    return f;
++}
++
++typedef struct
++{
++    input_item_node_t *p_node;
++    int i;
++} netdir_t;
++
++static void netdir_close(BD_DIR_H *dir)
++{
++    netdir_t *n = dir->internal;
++    input_item_node_Delete(n->p_node);
++    free(n);
++    free(dir);
++}
++
++static int netdir_read(BD_DIR_H *dir, BD_DIRENT *entry)
++{
++    netdir_t *n = dir->internal;
++    while (n->i < n->p_node->i_children)
++    {
++        const char *name = n->p_node->pp_children[n->i++]->p_item->psz_name;
++        if (name == NULL || *name == '\0')
++            continue;
++        strlcpy(entry->d_name, name, sizeof(entry->d_name));
++        return 0;
++    }
++    return 1;
++}
++
++static BD_DIR_H *netdisc_open_dir(void *handle, const char *rel)
++{
++    netdisc_t *d = handle;
++    char *url = netdisc_url(d, rel);
++    if (!url)
++        return NULL;
++    stream_t *s = vlc_stream_NewURL(VLC_OBJECT(d->p_demux), url);
++    if (!s)
++    {
++        free(url);
++        return NULL;
++    }
++    input_item_t *item = input_item_New(url, NULL);
++    free(url);
++    input_item_node_t *node = item ? input_item_node_Create(item) : NULL;
++    if (item)
++        input_item_Release(item);
++    if (!node || vlc_stream_ReadDir(s, node) != VLC_SUCCESS)
++    {
++        if (node)
++            input_item_node_Delete(node);
++        vlc_stream_Delete(s);
++        return NULL;
++    }
++    vlc_stream_Delete(s);
++    BD_DIR_H *dir = calloc(1, sizeof(*dir));
++    netdir_t *n = calloc(1, sizeof(*n));
++    if (!dir || !n)
++    {
++        free(dir);
++        free(n);
++        input_item_node_Delete(node);
++        return NULL;
++    }
++    n->p_node = node;
++    dir->internal = n;
++    dir->close = netdir_close;
++    dir->read = netdir_read;
++    return dir;
++}
++
++/* bluray://<scheme>://...: the folder's URL when it is a network one (not a local path), else NULL */
++static char *netdisc_base(demux_t *p_demux)
++{
++    if (strcasecmp(p_demux->psz_access, "bluray") || !p_demux->psz_location)
++        return NULL;
++    const char *loc = p_demux->psz_location;
++    const char *sep = strstr(loc, "://");
++    if (!sep || sep == loc || !strncasecmp(loc, "file://", 7))
++        return NULL;
++    char *base = strdup(loc);
++    if (base)
++    {
++        size_t len = strlen(base);
++        while (len > 0 && base[len - 1] == '/')
++            base[--len] = '\0';
++    }
++    return base;
++}
++
+ static int blurayOpen(vlc_object_t *object)
+ {
+     demux_t *p_demux = (demux_t*)object;
+@@ -812,6 +1019,23 @@ static int blurayOpen(vlc_object_t *object)
+     var_AddCallback( p_demux->p_input, "intf-event", onIntfEvent, p_demux );
+ 
+     /* Open BluRay */
++    char *psz_net = p_demux->s ? NULL : netdisc_base(p_demux);
++    if (psz_net) {
++        netdisc_t *nd = calloc(1, sizeof(*nd));
++        if (nd) {
++            nd->p_demux = p_demux;
++            nd->psz_base = psz_net;
++            p_sys->p_netdisc = nd;
++            p_sys->bluray = bd_init();
++            msg_Dbg(p_demux, "Blu-ray folder of the network: %s", psz_net);
++            if (p_sys->bluray && !bd_open_files(p_sys->bluray, nd, netdisc_open_dir, netdisc_open_file)) {
++                bd_close(p_sys->bluray);
++                p_sys->bluray = NULL;
++            }
++        } else {
++            free(psz_net);
++        }
++    } else
+ #ifdef BLURAY_DEMUX
+     if (p_demux->s) {
+         i_init_pos = vlc_stream_Tell(p_demux->s);
+@@ -1055,6 +1279,10 @@ static void blurayClose(vlc_object_t *object)
+     vlc_mutex_destroy(&p_sys->read_block_lock);
+ 
+     free(p_sys->psz_bd_path);
++    if (p_sys->p_netdisc) {
++        free(((netdisc_t *)p_sys->p_netdisc)->psz_base);
++        free(p_sys->p_netdisc);
++    }
+ }
+ 
+ /*****************************************************************************
+-- 
+2.47.3
+
