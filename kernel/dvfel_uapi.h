@@ -32,7 +32,7 @@
 #include <linux/types.h>
 
 /* module version (/sys/module/dvfel/version); compositors may require a minimum */
-#define DVFEL_VERSION		"2026.12.13.1"
+#define DVFEL_VERSION		"2026.12.13.2"
 
 #define DVFEL_MAX_BUFS		4
 /* bytes needed per buffer (includes a write-MIF margin) */
@@ -183,6 +183,9 @@ struct dvfel_reg_bufs2 {
  * plays. A later writer takes it over. It only acts while the display path converts
  * HDR10 to SDR. Status: /sys/module/dvfel/parameters/dtm_* (dtm_on, dtm_target,
  * dtm_peak, dtm_smooth, dtm_frames, ...).
+ * "dtm 2" (since 2026.12.13.2): measuring only, the picture untouched (a player's
+ * analyzer); dtm_hist holds the last frame's 128-bin max(R',G',B') histogram (PQ-uniform
+ * bins of the HDR10 signal), dtm_avg its average in nits, dtm_peak / dtm_smooth its peak.
  */
 
 #endif

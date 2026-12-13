@@ -18,6 +18,7 @@
  *     buffer through a kprobe on amvecm_matrix_process), else the newest ones; without fresh measurements
  *     (secure frames, no double-write copy) it hands the call to the stock algorithm.
  * Without HDR -> SDR conversion in the display path amvecm never asks, and nothing changes.
+ * "dtm 2" only measures (a player's analyzer: dtm_hist, dtm_avg, dtm_peak), without the algorithm.
  */
 #include <linux/kprobes.h>
 #include <linux/mm.h>
@@ -47,8 +48,13 @@ static int dtm_log;			/* frames between dmesg lines, 0 = off */
 module_param(dtm_log, int, 0644);
 
 /* status (read-only) */
-static int dtm_on;
+static int dtm_on;			/* 1 tone mapping, 2 measuring only (a player's analyzer), 0 off */
 module_param(dtm_on, int, 0444);
+static uint dtm_hist[DTM_HIST];		/* the last frame's max(R',G',B') histogram, 128 PQ-uniform bins */
+static int dtm_hist_n = DTM_HIST;
+module_param_array(dtm_hist, uint, &dtm_hist_n, 0444);
+static uint dtm_avg;			/* nits: the last frame's average max(R,G,B) in linear light */
+module_param(dtm_avg, uint, 0444);
 static uint dtm_target;			/* nits -> SDR 1.0, from the player */
 module_param(dtm_target, uint, 0444);
 static ulong dtm_frames, dtm_cuts, dtm_skipped, dtm_dropped, dtm_calls, dtm_matched, dtm_newest, dtm_stock;
@@ -105,11 +111,11 @@ static void dtm_measure(const struct dtm_desc *d)
 	u32 g[DTM_OE_X], pk, pk_q, diff = 0;
 	const u8 *y, *uv;
 	unsigned long flags;
-	u64 acc = 0;
+	u64 acc = 0, lin = 0;
 	bool cut;
 	int i;
 
-	if (!target || !pfn_valid(PHYS_PFN(d->y)) || !pfn_valid(PHYS_PFN(d->y + ylen - 1)) ||
+	if ((dtm_on == 1 && !target) || !pfn_valid(PHYS_PFN(d->y)) || !pfn_valid(PHYS_PFN(d->y + ylen - 1)) ||
 	    !pfn_valid(PHYS_PFN(d->uv)) || !pfn_valid(PHYS_PFN(d->uv + uvlen - 1)) ||
 	    codec_mm_video_tvp_enabled()) {
 		dtm_skipped++;
@@ -135,6 +141,11 @@ static void dtm_measure(const struct dtm_desc *d)
 	}
 	if (!total)
 		return;
+	/* the analyzer's figures: the histogram and the average (bin centres in linear light) */
+	for (i = 0; i < DTM_HIST; i++)
+		lin += (u64)hist[i] * (dtm_lin_from_pq(i * 512 + 256) >> 8);
+	memcpy(dtm_hist, hist, sizeof(dtm_hist));
+	dtm_avg = (u32)((div_u64(lin, total) * 10000) >> 24);
 	/* the scene peak: the upper edge of the bin holding the peak_permille pixel */
 	for (pk = 0; pk < DTM_HIST - 1; pk++) {
 		acc += hist[pk];
@@ -159,6 +170,11 @@ static void dtm_measure(const struct dtm_desc *d)
 	} else {
 		dtm_s -= ((dtm_s - pk_q) * min(READ_ONCE(dtm_fall), 256u)) / 256;
 	}
+	dtm_frames++;
+	dtm_peak = dtm_nits(pk_q);
+	dtm_smooth = dtm_nits(dtm_s);
+	if (dtm_on != 1)
+		return;	/* measuring only */
 	dtm_gains(g, dtm_x, dtm_pqx, dtm_s, clamp(target, 100u, 10000u));
 
 	spin_lock_irqsave(&dtm_tag_lock, flags);
@@ -170,9 +186,6 @@ static void dtm_measure(const struct dtm_desc *d)
 	dtm_newest_i = i;
 	spin_unlock_irqrestore(&dtm_tag_lock, flags);
 
-	dtm_frames++;
-	dtm_peak = dtm_nits(pk_q);
-	dtm_smooth = dtm_nits(dtm_s);
 	if (dtm_log > 0 && (dtm_frames % dtm_log == 1 || cut))
 		pr_info(DRV_NAME ": dtm #%lu%s peak %u nits, smoothed %u, target %u; shown %lu (matched %lu, newest %lu, stock %lu)\n",
 			dtm_frames, cut ? " cut" : "", dtm_peak, dtm_smooth, target,
@@ -282,25 +295,28 @@ static void dtm_stop(void)
 {
 	if (!dtm_on)
 		return;
-	if (dtm_reg && READ_ONCE(dtm_reg->pre_hdr10_tmo_alg) == dtm_alg)
-		WRITE_ONCE(dtm_reg->pre_hdr10_tmo_alg, dtm_stock_alg);
-	msleep(50);	/* a call already running ends within a vsync */
+	if (dtm_on == 1) {
+		if (dtm_reg && READ_ONCE(dtm_reg->pre_hdr10_tmo_alg) == dtm_alg)
+			WRITE_ONCE(dtm_reg->pre_hdr10_tmo_alg, dtm_stock_alg);
+		msleep(50);	/* a call already running ends within a vsync */
+		unregister_kprobe(&dtm_shown_kp);
+	}
 	unregister_kprobe(&dtm_ready_kp);
-	unregister_kprobe(&dtm_shown_kp);
 	flush_workqueue(dtm_wq);
 	dtm_on = 0;
 	pr_info(DRV_NAME ": dtm off after %lu frames (shown %lu: matched %lu, newest %lu, stock %lu)\n",
 		dtm_frames, dtm_calls, dtm_matched, dtm_newest, dtm_stock);
 }
 
-/* dtm_lock held */
-static int dtm_start(void)
+/* dtm_lock held; mode 1 tone mapping, 2 measuring only */
+static int dtm_start(int mode)
 {
 	unsigned long flags;
 	int ret;
 
-	if (dtm_on)
+	if (dtm_on == mode)
 		return 0;
+	dtm_stop();
 	if (!dtm_wq)
 		return -ENOMEM;
 	dtm_reg = tmo_fw_param_get();
@@ -319,27 +335,38 @@ static int dtm_start(void)
 	dtm_ready_kp.flags = 0;
 	dtm_shown_kp.addr = NULL;
 	dtm_shown_kp.flags = 0;
-	ret = register_kprobe(&dtm_shown_kp);
-	if (ret) {
-		pr_warn(DRV_NAME ": dtm: no kprobe on amvecm_matrix_process (%d)\n", ret);
-		return ret;
+	memset(dtm_hist, 0, sizeof(dtm_hist));
+	dtm_peak = dtm_smooth = dtm_avg = 0;
+	if (mode == 1) {
+		ret = register_kprobe(&dtm_shown_kp);
+		if (ret) {
+			pr_warn(DRV_NAME ": dtm: no kprobe on amvecm_matrix_process (%d)\n", ret);
+			return ret;
+		}
 	}
+	/* (dtm_on before the probe: the first frame's worker reads it) */
+	dtm_on = mode;
 	ret = register_kprobe(&dtm_ready_kp);
 	if (ret) {
-		unregister_kprobe(&dtm_shown_kp);
+		dtm_on = 0;
+		if (mode == 1)
+			unregister_kprobe(&dtm_shown_kp);
 		pr_warn(DRV_NAME ": dtm: no kprobe on vdec_vframe_ready (%d)\n", ret);
 		return ret;
+	}
+	if (mode == 2) {
+		pr_info(DRV_NAME ": dtm measuring only\n");
+		return 0;
 	}
 	dtm_stock_alg = READ_ONCE(dtm_reg->pre_hdr10_tmo_alg);
 	if (dtm_stock_alg == dtm_alg)
 		dtm_stock_alg = NULL;
 	WRITE_ONCE(dtm_reg->pre_hdr10_tmo_alg, dtm_alg);
-	dtm_on = 1;
 	pr_info(DRV_NAME ": dtm on, target %u nits (stock algorithm %ps)\n", dtm_target, dtm_stock_alg);
 	return 0;
 }
 
-/* /dev/dvfel write: "dtm 1 <target nits>" or "dtm 0" */
+/* /dev/dvfel write: "dtm 1 <target nits>", "dtm 2" (measuring only) or "dtm 0" */
 static ssize_t dvfel_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
 {
 	char buf[32];
@@ -352,13 +379,14 @@ static ssize_t dvfel_write(struct file *f, const char __user *ubuf, size_t len, 
 		return -EFAULT;
 	buf[len] = 0;
 	n = sscanf(buf, "dtm %d %u", &on, &nits);
-	if (n < 1 || (on && (n < 2 || nits < 100 || nits > 10000)))
+	if (n < 1 || on < 0 || on > 2 || (on == 1 && (n < 2 || nits < 100 || nits > 10000)))
 		return -EINVAL;
 	mutex_lock(&dtm_lock);
 	if (on) {
-		WRITE_ONCE(dtm_target, nits);
+		if (on == 1)
+			WRITE_ONCE(dtm_target, nits);
 		dtm_owner = f;
-		ret = dtm_start();
+		ret = dtm_start(on);
 		if (ret)
 			dtm_owner = NULL;
 	} else if (dtm_owner == f) {
