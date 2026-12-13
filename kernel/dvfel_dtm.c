@@ -125,10 +125,21 @@ module_param(dtm_knee, int, 0644);
 module_param(dtm_shadow, int, 0644);
 module_param(dtm_speed, uint, 0644);
 static atomic_t dtm_par_gen = ATOMIC_INIT(0);
+/*
+ * "1:1 wherever it can be": the knee start no lower than the scene's dtm_auto_knee per mille pixel (smoothed, dtm_kf),
+ * so a scene's bulk stays 1:1 and only its top is compressed (0: the plain BT.2390 knee). white (0..100): highlights
+ * whitened towards the top through the chroma gain stage - towards grey, so always inside the gamut, hue kept.
+ */
+static uint dtm_auto_knee = 980;
+module_param(dtm_auto_knee, uint, 0644);
+static int dtm_white;
+module_param(dtm_white, int, 0644);
+static u32 dtm_kf;			/* smoothed knee floor, PQ Q16 */
 
 static void dtm_curve(u32 *g, u32 lw_q, u32 target)
 {
-	dtm_gains(g, dtm_x, dtm_pqx, lw_q, clamp(target, 100u, 10000u), READ_ONCE(dtm_knee), READ_ONCE(dtm_shadow));
+	dtm_gains(g, dtm_x, dtm_pqx, lw_q, clamp(target, 100u, 10000u), READ_ONCE(dtm_knee), READ_ONCE(dtm_shadow),
+		  READ_ONCE(dtm_auto_knee) ? READ_ONCE(dtm_kf) : 0);
 }
 
 static u32 dtm_nits(u32 q)
@@ -141,7 +152,7 @@ static void dtm_measure(const struct dtm_desc *d)
 	size_t ylen = (size_t)d->ys * d->yr, uvlen = (size_t)d->uvs * (d->yr / 2);
 	u32 hist[DTM_HIST] = {0}, x, r, total = 0, step = clamp(READ_ONCE(dtm_mstep), 1, 8);
 	u32 pm = clamp(READ_ONCE(dtm_peak_permille), 500u, 1000u), target = READ_ONCE(dtm_target);
-	u32 g[DTM_OE_X], pk, pk_q, diff = 0;
+	u32 g[DTM_OE_X], pk, pk_q, kf_q, diff = 0;
 	const u8 *y, *uv;
 	unsigned long flags;
 	u64 acc = 0, lin = 0;
@@ -191,6 +202,18 @@ static void dtm_measure(const struct dtm_desc *d)
 			break;
 	}
 	pk_q = (pk + 1) * 512;
+	/* the knee floor: the bin holding the dtm_auto_knee per mille pixel */
+	{
+		u32 kb, akp = clamp(READ_ONCE(dtm_auto_knee), 500u, 999u);
+		u64 a2 = 0;
+
+		for (kb = 0; kb < DTM_HIST - 1; kb++) {
+			a2 += hist[kb];
+			if (a2 * 1000 >= (u64)total * akp)
+				break;
+		}
+		kf_q = (kb + 1) * 512;
+	}
 	if (dtm_have_prev) {
 		for (i = 0; i < DTM_HIST; i++)
 			diff += hist[i] > dtm_prev[i] ? hist[i] - dtm_prev[i] : dtm_prev[i] - hist[i];
@@ -200,6 +223,11 @@ static void dtm_measure(const struct dtm_desc *d)
 	}
 	memcpy(dtm_prev, hist, sizeof(dtm_prev));
 	dtm_have_prev = true;
+	/* (as the peak: a cut jumps, else it follows an eighth of the way per frame) */
+	if (cut)
+		dtm_kf = kf_q;
+	else
+		dtm_kf = (u32)((s32)dtm_kf + ((s32)kf_q - (s32)dtm_kf) / 8);
 	if (cut) {
 		dtm_s = pk_q;
 		dtm_cuts++;
@@ -289,10 +317,24 @@ static int dtm_ready_pre(struct kprobe *kp, struct pt_regs *regs)
 }
 static struct kprobe dtm_ready_kp = { .symbol_name = "vdec_vframe_ready", .pre_handler = dtm_ready_pre };
 
+static void dtm_cg_vsync(void);
+static void dtm_put_gains_now(void);
+static int dtm_regain_pending;		/* a control changed: the curve onto the stage in the next vsync (a paused film too) */
+
 /* vsync: amvecm_matrix_process(vf, vf_rpt, ...) comes before the tone curve step */
 static int dtm_shown_pre(struct kprobe *kp, struct pt_regs *regs)
 {
 	const struct vframe_s *vf = (const struct vframe_s *)regs->regs[0];
+	int m = READ_ONCE(dtm_on);
+
+	/* (every vsync, a paused film's too: amvecm asks our algorithm only for a new frame) */
+	if (m == 1 || m == 3) {
+		dtm_cg_vsync();
+		if (READ_ONCE(dtm_regain_pending)) {
+			WRITE_ONCE(dtm_regain_pending, 0);
+			dtm_put_gains_now();
+		}
+	}
 
 	if (!vf)
 		vf = (const struct vframe_s *)regs->regs[1];
@@ -309,6 +351,98 @@ static int dtm_osd_want = -1, dtm_osd_have = -1;
 /* mode 3's tables to write in the next vsync (VPP registers only go through amvecm's queue there) */
 static int dtm_stage_pending;
 
+#define DTM_NSLICE	4
+static const u32 dtm_hdr2[DTM_NSLICE] = { 0x25a0, 0x26a0, 0x2ca0, 0x3ea0 };	/* VD1, its slices 1-3: HDR2_CTRL */
+
+/* the chroma gain LUT (65 points over the stage's output Y / I): [base] (0x3ff = 1.0, as Amlogic writes its LUTs) times
+ * the whitening: 1 up to dtm_cg_lo % of the range, then down to 1 - 0.85 * white / 100 at the top (a square ease) */
+#define DTM_CG_N	65
+/* (the whitening's range over the LUT's index, per cent: from dtm_cg_lo to dtm_cg_hi) */
+static uint dtm_cg_lo = 35, dtm_cg_hi = 100;	/* (the index is the output's linear Y, 1.0 = the target: measured on the .60) */
+module_param(dtm_cg_lo, uint, 0644);
+module_param(dtm_cg_hi, uint, 0644);
+static void dtm_cg_lut(u32 *lut, u32 base)
+{
+	int k, w = clamp(READ_ONCE(dtm_white), 0, 100);
+	u32 lo = min(READ_ONCE(dtm_cg_lo), 99u), hi = clamp(READ_ONCE(dtm_cg_hi), lo + 1, 100u);
+
+	for (k = 0; k < DTM_CG_N; k++) {
+		u64 d = 65536;
+		u32 kp = k * 100 / (DTM_CG_N - 1);
+
+		if (w && kp > lo) {
+			u64 t = ((u64)(min(kp, hi) - lo) << 16) / (hi - lo);
+
+			d = 65536 - ((t * t) >> 16) * 85 * w / 10000;
+		}
+		lut[k] = (u32)((((u64)base + 1) * d >> 16) - 1);
+	}
+}
+
+static void dtm_put_cg(u32 b, const u32 *lut)
+{
+	int k;
+
+	VSYNC_WR_MPEG_REG(b + 0x22, 0);					/* CGAIN LUT address */
+	for (k = 0; k < DTM_CG_N / 2; k++)
+		VSYNC_WR_MPEG_REG(b + 0x23, (lut[2 * k + 1] << 16) | lut[2 * k]);
+	VSYNC_WR_MPEG_REG(b + 0x23, lut[DTM_CG_N - 1]);
+}
+
+/* vsync (modes 1 and 3): the whitening on the HDR -> SDR stage's chroma gain, again after Amlogic's set-ups (they
+ * switch the stage off: HDR_SDR has it off) and when the control changes; off again when it goes to 0 */
+static void dtm_cg_vsync(void)
+{
+	static int gen = -1;
+	static bool on;
+	u32 lut[DTM_CG_N];
+	int s, g = atomic_read(&dtm_par_gen);
+	bool want = READ_ONCE(dtm_white) > 0;
+
+	for (s = 0; s < DTM_NSLICE; s++) {
+		u32 b = dtm_hdr2[s], c = aml_read_vcbus(b);
+
+		if (s && !(c & BIT(13)))
+			continue;
+		if (want && (!(c & BIT(0)) || g != gen)) {
+			dtm_cg_lut(lut, 0x3ff);
+			dtm_put_cg(b, lut);
+			VSYNC_WR_MPEG_REG_BITS(b + 0x25, 0x1000, 16, 13);	/* CGAIN_COEF1: 12-bit normalisation */
+			VSYNC_WR_MPEG_REG_BITS(b, 0, 12, 1);
+			VSYNC_WR_MPEG_REG_BITS(b, 1, 0, 1);
+		} else if (!want && on && (c & BIT(0))) {
+			VSYNC_WR_MPEG_REG_BITS(b, 0, 0, 1);
+		}
+	}
+	gen = g;
+	on = want;
+}
+
+static void dtm5_put_gains(int s, const u32 *g);
+/* vsync (modes 1 and 3): the newest curve straight onto the HDR -> SDR stage's OOTF (a control changed) */
+static void dtm_put_gains_now(void)
+{
+	u32 g[DTM_OE_X];
+	unsigned long flags;
+	int s;
+
+	spin_lock_irqsave(&dtm_tag_lock, flags);
+	if (dtm_newest_i < 0) {
+		spin_unlock_irqrestore(&dtm_tag_lock, flags);
+		return;
+	}
+	memcpy(g, dtm_tags[dtm_newest_i].gain, sizeof(g));
+	spin_unlock_irqrestore(&dtm_tag_lock, flags);
+	for (s = 0; s < DTM_NSLICE; s++) {
+		u32 c = aml_read_vcbus(dtm_hdr2[s]);
+
+		/* (only a stage tone mapping now: HDR -> SDR, its OOTF on) */
+		if (!(c & BIT(13)) || !(c & BIT(2)))
+			continue;
+		dtm5_put_gains(s, g);
+	}
+}
+
 /* amvecm, vsync: the gains for the frame going up */
 static void dtm_alg(struct aml_tmo_reg_sw *reg, u32 *gain, int *hist)
 {
@@ -321,6 +455,7 @@ static void dtm_alg(struct aml_tmo_reg_sw *reg, u32 *gain, int *hist)
 	/* (mode 3: its tables and the menus' planes in the vsync, where amvecm's register queue works) */
 	dtm_stage_vsync();
 	dtm_osd_vsync();
+	dtm_cg_vsync();
 	spin_lock_irqsave(&dtm_tag_lock, flags);
 	for (i = 0; i < DTM_TAGS && key; i++)
 		if (dtm_tags[i].used && dtm_tags[i].key == key) {
@@ -353,8 +488,6 @@ static void dtm_alg(struct aml_tmo_reg_sw *reg, u32 *gain, int *hist)
  * instead of bypass. Amlogic writes its own tables at every HDR -> SDR setup: ours follow each of its writes
  * (kretprobes on s5_set_oetf_lut / s5_set_hdr_matrix) in the same vsync queue.
  */
-#define DTM_NSLICE	4
-static const u32 dtm_hdr2[DTM_NSLICE] = { 0x25a0, 0x26a0, 0x2ca0, 0x3ea0 };	/* VD1, its slices 1-3: HDR2_CTRL */
 #define HDR2_OETF_ADDR	0x20	/* from HDR2_CTRL */
 #define HDR2_OETF_DATA	0x21
 #define HDR2_MTXO	0x0e	/* MATRIXO_COEF00_01 .. COEF22: +0x0e .. +0x12 */
@@ -810,7 +943,7 @@ static void dtm5_setup(int n)
 {
 	struct vinfo_s *vi = get_current_vinfo();
 	static const enum hdr_module_sel mod[DTM_NSLICE] = { VD1_HDR, S5_VD1_SLICE1, S5_VD1_SLICE2, S5_VD1_SLICE3 };
-	int s, k;
+	int s;
 
 	for (s = 0; s < n; s++) {
 		u32 b = dtm_hdr2[s];
@@ -834,10 +967,13 @@ static void dtm5_setup(int n)
 		VSYNC_WR_MPEG_REG(b + DTM5_CG_OFFT, (512 << 16) | 512);
 		VSYNC_WR_MPEG_REG(b + DTM5_CG_COEF0, ((350 << 2) << 16) | (351 << 2));
 		VSYNC_WR_MPEG_REG(b + DTM5_CG_COEF1, (0x1000 << 16) | (175 << 2));
-		VSYNC_WR_MPEG_REG(b + DTM5_CG_ADDR, 0);
-		for (k = 0; k < 32; k++)
-			VSYNC_WR_MPEG_REG(b + DTM5_CG_DATA, (0x7ff << 16) | 0x7ff);
-		VSYNC_WR_MPEG_REG(b + DTM5_CG_DATA, 0x7ff);
+		{
+			u32 lut[DTM_CG_N];
+
+			/* (2.0 for P / 2, T / 2, times the whitening) */
+			dtm_cg_lut(lut, 0x7ff);
+			dtm_put_cg(b, lut);
+		}
 		VSYNC_WR_MPEG_REG_BITS(b, 0, 12, 1);	/* chroma gain indexed by "Y" (here I) */
 		VSYNC_WR_MPEG_REG_BITS(b, 1, 0, 1);	/* chroma gain on */
 		dtm5_put_gains(s, dtm5_gain);
@@ -900,6 +1036,20 @@ static int dtm5_vs_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		nslice_set = n;
 		memcpy(dtm5_last, dtm5_gain, sizeof(dtm5_last));
 		return 0;
+	}
+	/* (the whitening changed: the chroma gain LUT again) */
+	{
+		static int cg_gen = -1;
+		int g = atomic_read(&dtm_par_gen);
+
+		if (g != cg_gen) {
+			u32 lut[DTM_CG_N];
+
+			dtm_cg_lut(lut, 0x7ff);
+			for (s = 0; s < n; s++)
+				dtm_put_cg(dtm_hdr2[s], lut);
+			cg_gen = g;
+		}
 	}
 	if (!memcmp(dtm5_last, dtm5_gain, sizeof(dtm5_last)))
 		return 0;
@@ -1008,6 +1158,7 @@ static int dtm_h10p_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		return 0;
 	dtm_stage_vsync();
 	dtm_osd_vsync();
+	dtm_cg_vsync();
 	spin_lock_irqsave(&dtm_tag_lock, flags);
 	for (i = 0; i < DTM_TAGS && key; i++)
 		if (dtm_tags[i].used && dtm_tags[i].key == key) {
@@ -1246,6 +1397,7 @@ static void dtm_regain(void)
 		dtm_newest_i = i;
 	}
 	spin_unlock_irqrestore(&dtm_tag_lock, flags);
+	WRITE_ONCE(dtm_regain_pending, 1);
 }
 
 /* dtm_lock held: "dtmp <name> <value>" */
@@ -1270,6 +1422,10 @@ static int dtm_param(const char *name, int v)
 		if (v < -50 || v > 50)
 			return -EINVAL;
 		WRITE_ONCE(*(name[0] == 'k' ? &dtm_knee : &dtm_shadow), v);
+	} else if (!strcmp(name, "white")) {
+		if (v < 0 || v > 100)
+			return -EINVAL;
+		WRITE_ONCE(dtm_white, v);
 	} else if (!strcmp(name, "peak")) {
 		if (v < 990 || v > 1000)
 			return -EINVAL;

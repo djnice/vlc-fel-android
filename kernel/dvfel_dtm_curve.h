@@ -81,12 +81,17 @@ static inline u64 dtm_lin_from_nits(u32 nits)
  * gains for scene peak lw_q (PQ Q16) and target P nits; pqx[] = PQ Q16 of the x-grid, x[] = the grid.
  * knee (-50..50): the knee start moved - up towards the top (more of the picture 1:1, a later and harder roll-off)
  * or down towards black (an earlier, softer one); shadow (-50..50): the picture below ~10 nits lifted or deepened,
- * by up to that many percent at black, fading out towards 10 nits. Returns the knee start KS (Q16), for logging.
+ * by up to that many percent at black, fading out towards 10 nits. ksf (PQ Q16, 0: none): the knee start at least
+ * there - the scene's bulk kept 1:1 (its histogram's 98 %, smoothed), up to 90 % of the target. Returns KS (Q16).
+ * A knee above BT.2390's (1.5 * maxlum - 0.5) would make the spline overshoot the target and clip the highlights above:
+ * its slope at the knee is then cut to 3 * (maxlum - KS) / (1 - KS) (Fritsch-Carlson: monotonic, the top reached at
+ * the peak, a harder roll-off instead of a clip).
  */
-static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u32 p_nits, int knee, int shadow)
+static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u32 p_nits, int knee, int shadow,
+			    u32 ksf)
 {
 	u32 p_q = dtm_pq_from_lin(dtm_lin_from_nits(p_nits));
-	s64 maxlum, ks, e1, e2, t, t2, t3, h00, h10, h01;
+	s64 maxlum, ks, e1, e2, t, t2, t3, h00, h10, h01, m0;
 	u64 lout, y, g;
 	int i;
 
@@ -96,6 +101,14 @@ static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u
 	ks = (3 * maxlum) / 2 - 32768;
 	if (ks < 0)
 		ks = 0;
+	if (ksf && maxlum < 65536) {
+		s64 f = ((s64)ksf << 16) / lw_q, cap = maxlum * 90 / 100;
+
+		if (f > cap)
+			f = cap;
+		if (f > ks)
+			ks = f;
+	}
 	knee = clamp(knee, -50, 50);
 	if (ks < 65536) {
 		if (knee > 0)
@@ -103,6 +116,12 @@ static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u
 		else if (knee < 0)
 			ks = ks * (100 + knee) / 100;
 	}
+	/* the knee's tangent: 1 (C1) where it can be, else the largest without overshoot */
+	m0 = 65536 - ks;
+	if (ks < 65536 && 3 * (maxlum - ks) < 65536 - ks)
+		m0 = 3 * (maxlum - ks);
+	if (m0 < 0)
+		m0 = 0;
 	for (i = 0; i < DTM_OE_X; i++) {
 		if (!x[i]) {
 			g = (u64)10000 * DTM_GAIN_ONE / p_nits;
@@ -120,7 +139,7 @@ static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u
 			h00 = 2 * t3 - 3 * t2 + 65536;
 			h10 = t3 - 2 * t2 + t;
 			h01 = -2 * t3 + 3 * t2;
-			e2 = (h00 * ks + h10 * (65536 - ks) + h01 * maxlum) >> 16;
+			e2 = (h00 * ks + h10 * m0 + h01 * maxlum) >> 16;
 		}
 		if (e2 < 0)
 			e2 = 0;
