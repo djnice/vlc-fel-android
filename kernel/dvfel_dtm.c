@@ -682,6 +682,82 @@ static int dtm5_restore;		/* stop: the stage back to bypass in the next vsync (1
 static int dtm5_force;			/* start: the stage set up in the next vsync whatever it holds (a new target) */
 static u32 dtm5_gain[DTM_OE_X], dtm5_last[DTM_OE_X];
 
+/*
+ * The scene peak from the film's own level 1 (RPU) instead of our base layer measurement (which read a scene at 147
+ * nits that L1 put at 391, 12-13): the Dolby library's read_md(?, md) gets the frame's DM metadata - source min / max
+ * PQ big-endian at +64 / +66, the number of extension blocks at +70, then the blocks (length 4 bytes big-endian,
+ * level 1 byte, payload; level 1: min, max, avg PQ, 12-bit big-endian). Checked on the .60 against libvlc's own RPU
+ * reading of the same frame (12 / 2559 / 1229). It is called in the vsync for the frame going up.
+ */
+static int dtm_l1_use = 1;		/* 0: the measurement as in modes 1 and 3 */
+module_param(dtm_l1_use, int, 0644);
+static uint dtm_l1;			/* nits: the last L1 max read */
+module_param(dtm_l1, uint, 0444);
+static uint dtm5_src;			/* nits: the source peak of the curve on screen (L1 or measured, capped) */
+module_param(dtm5_src, uint, 0444);
+static ulong dtm5_l1_curves;		/* curves made from L1 */
+module_param(dtm5_l1_curves, ulong, 0444);
+static u32 dtm_l1_pq;			/* 12-bit PQ, 0: none */
+static u64 dtm_l1_t;
+static bool dtm_l1_kp_on;
+#define DTM_MD_LEN	256
+
+static int dtm_l1_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	u8 md[DTM_MD_LEN];
+	u32 smax, off, n, i;
+
+	if (READ_ONCE(dtm_on) != 5 || probe_kernel_read(md, (void *)regs->regs[1], sizeof(md)))
+		return 0;
+	smax = (md[66] << 8 | md[67]) & 0xfff;
+	if (smax < 2081)	/* (not a DM metadata buffer, or a master under 100 nits) */
+		return 0;
+	n = md[70];
+	for (i = 0, off = 71; i < n && off + 5 <= DTM_MD_LEN; i++) {
+		u32 len = (u32)md[off] << 24 | md[off + 1] << 16 | md[off + 2] << 8 | md[off + 3];
+		u8 level = md[off + 4];
+
+		if (len > DTM_MD_LEN)
+			return 0;
+		if (level == 1 && len >= 6 && off + 11 <= DTM_MD_LEN) {
+			u32 mx = (md[off + 7] << 8 | md[off + 8]) & 0xfff;
+
+			if (mx) {
+				WRITE_ONCE(dtm_l1_pq, mx);
+				WRITE_ONCE(dtm_l1_t, ktime_get_ns());
+			}
+			return 0;
+		}
+		off += 5 + len;
+	}
+	return 0;
+}
+static struct kprobe dtm_l1_kp = { .symbol_name = "read_md", .pre_handler = dtm_l1_pre };
+
+/* vsync: the curve from the frame's L1 (true: [g] filled) */
+static bool dtm5_l1_gains(u32 *g, u32 target)
+{
+	static u32 q_last, t_last;
+	static u32 g_last[DTM_OE_X];
+	u32 l1 = READ_ONCE(dtm_l1_pq), q, src;
+
+	if (!READ_ONCE(dtm_l1_use) || !l1 || ktime_get_ns() - READ_ONCE(dtm_l1_t) > DTM_STALE_NS)
+		return false;
+	q = (u32)(((u64)l1 * 65535 + 2047) / 4095);
+	src = dtm_pq_from_lin(dtm_lin_from_nits(clamp(READ_ONCE(dtm_dv_src), 100u, 10000u)));
+	q = min(q, src);
+	if (q != q_last || target != t_last) {
+		dtm_gains(g_last, dtm_x, dtm_pqx, q, target);
+		q_last = q;
+		t_last = target;
+		dtm_l1 = dtm_nits(l1 << 4);
+		dtm5_src = dtm_nits(q);
+		dtm5_l1_curves++;
+	}
+	memcpy(g, g_last, sizeof(g_last));
+	return true;
+}
+
 static void dtm5_put_mtx(u32 a, const int *c)
 {
 	VSYNC_WR_MPEG_REG(a, ((u32)(c[0] & 0x1fff) << 16) | (c[1] & 0x1fff));
@@ -794,6 +870,8 @@ static int dtm5_vs_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	if (use >= 0)
 		memcpy(dtm5_gain, dtm_tags[use].gain, sizeof(dtm5_gain));
 	spin_unlock_irqrestore(&dtm_tag_lock, flags);
+	/* (the film's own L1 first, where it has one) */
+	dtm5_l1_gains(dtm5_gain, clamp(READ_ONCE(dtm_target), 100u, 10000u));
 	dtm_calls++;
 	n = dtm5_nslice();
 	/* the Dolby driver and amvecm put the stage back to bypass at their own set-ups: ours again whenever it is not */
@@ -841,12 +919,24 @@ static int dtm5_on(void)
 		dtm_pkt_kp.flags = 0;
 		dtm_pkt_on = dtm_pkt_kp.addr && !register_kprobe(&dtm_pkt_kp);
 	}
+	dtm_l1_pq = 0;
+	dtm_l1 = dtm5_src = 0;
+	dtm5_l1_curves = 0;
+	dtm_l1_kp.addr = NULL;
+	dtm_l1_kp.flags = 0;
+	dtm_l1_kp_on = !register_kprobe(&dtm_l1_kp);
+	if (!dtm_l1_kp_on)
+		pr_warn(DRV_NAME ": dtm 5: no probe on the Dolby library's read_md: the base layer measured instead of L1\n");
 	dtm5_vs_rp.kp.addr = NULL;
 	dtm5_vs_rp.kp.flags = 0;
 	ret = register_kretprobe(&dtm5_vs_rp);
 	if (ret && dtm_pkt_on) {
 		unregister_kprobe(&dtm_pkt_kp);
 		dtm_pkt_on = false;
+	}
+	if (ret && dtm_l1_kp_on) {
+		unregister_kprobe(&dtm_l1_kp);
+		dtm_l1_kp_on = false;
 	}
 	return ret;
 }
@@ -860,12 +950,16 @@ static void dtm5_off(void)
 	for (i = 0; i < 10 && READ_ONCE(dtm5_restore) != 2; i++)
 		msleep(20);
 	unregister_kretprobe(&dtm5_vs_rp);
+	if (dtm_l1_kp_on) {
+		unregister_kprobe(&dtm_l1_kp);
+		dtm_l1_kp_on = false;
+	}
 	if (dtm_pkt_on) {
 		unregister_kprobe(&dtm_pkt_kp);
 		dtm_pkt_on = false;
 	}
-	pr_info(DRV_NAME ": dtm 5 off: %lu set-ups, %lu gain writes, %lu vsyncs without Dolby HDR10%s\n",
-		dtm5_setups, dtm5_gain_writes, dtm5_idle, dtm5_restore == 2 ? "" : ", stage left to amvecm");
+	pr_info(DRV_NAME ": dtm 5 off: %lu set-ups, %lu gain writes (%lu curves from L1), %lu vsyncs without Dolby HDR10%s\n",
+		dtm5_setups, dtm5_gain_writes, dtm5_l1_curves, dtm5_idle, dtm5_restore == 2 ? "" : ", stage left to amvecm");
 }
 
 /* dtm_lock held: mode 3's own parts on / off */
