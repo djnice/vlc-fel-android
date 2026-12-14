@@ -1056,7 +1056,8 @@ static int dtm5_force;			/* start: the stage set up in the next vsync whatever i
 static u32 dtm5_gain[DTM_OE_X], dtm5_last[DTM_OE_X];
 
 /*
- * The scene peak from the film's own level 1 (RPU) instead of our base layer measurement (which read a scene at 147
+ * The scene peak from the film's own level 1 (RPU) instead of our base layer measurement (a player's choice: "dtmp l1 0/1";
+ * before 2026.12.14.2 the measurement most likely read the FEL's enhancement layer - a scene at 147
  * nits that L1 put at 391, 12-13): the Dolby library's read_md(?, md) gets the frame's DM metadata - source min / max
  * PQ big-endian at +64 / +66, the number of extension blocks at +70, then the blocks (length 4 bytes big-endian,
  * level 1 byte, payload; level 1: min, max, avg PQ, 12-bit big-endian). Checked on the .60 against libvlc's own RPU
@@ -1657,6 +1658,12 @@ static int dtm_param(const char *name, int v)
 		if (v < 990 || v > 1000)
 			return -EINVAL;
 		WRITE_ONCE(dtm_peak_permille, v);
+	} else if (!strcmp(name, "l1")) {
+		/* a Dolby Vision film's scene peak (mode 5): 1 its RPU's L1, 0 our measurement of the base layer */
+		if (v < 0 || v > 1)
+			return -EINVAL;
+		WRITE_ONCE(dtm_l1_use, v);
+		WRITE_ONCE(dtm5_force, 1);
 	} else if (!strcmp(name, "speed")) {
 		if (v < 25 || v > 400)
 			return -EINVAL;
