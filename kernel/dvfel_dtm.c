@@ -95,6 +95,30 @@ module_param(dtm_avg, uint, 0444);
  * player's subtitles in the scene's colour (djnice/cinefuze#24); with dtm_cuts a player changes them at a cut
  */
 static uint dtm_rgb[3];
+/*
+ * the last frame's dominant tone: its colourful samples (chroma above ~6 %, not near black) sorted into 8 hue sectors
+ * of the Cb / Cr plane; of the strongest three neighbouring sectors the mean Cb, Cr (x1024 of the full chroma scale:
+ * -512..512) and their share of the picture (per mille) - the scene's tint. The plain average greys it out (a film's
+ * average is a warm grey nearly always), so does all of the colourful samples' mean (a green and magenta scene's
+ * chroma cancels). A player's subtitles take it (djnice/cinefuze#24, madVR's DSO idea).
+ */
+static int dtm_tone[3];
+static int dtm_tone_n = 3;
+module_param_array(dtm_tone, int, &dtm_tone_n, 0444);
+
+/* a chroma's hue sector, 0..7 counterclockwise from +Cb (45 degrees each) */
+static int dtm_hue_sector(int u, int v)
+{
+	int au = abs(u), av = abs(v);
+
+	if (u > 0 && v >= 0)
+		return av > au ? 1 : 0;
+	if (u <= 0 && v > 0)
+		return av > au ? 2 : 3;
+	if (u < 0 && v <= 0)
+		return av > au ? 5 : 4;
+	return av > au ? 6 : 7;
+}
 static int dtm_rgb_n = 3;
 module_param_array(dtm_rgb, uint, &dtm_rgb_n, 0444);
 static uint dtm_target;			/* nits -> SDR 1.0, from the player */
@@ -292,6 +316,8 @@ static void dtm_measure(const struct dtm_desc *d)
 	const u8 *y, *uv;
 	unsigned long flags;
 	u64 acc = 0, lin = 0, sr = 0, sg = 0, sb = 0;
+	s64 tu[8] = {0}, tv[8] = {0};
+	u32 tn[8] = {0};
 	/* YCbCr -> R'G'B' (x1024): BT.2020 NCL, or BT.709 (an SDR stream's: the colour's average only, the peak is HDR's) */
 	const int kr = d->bt709 ? 1613 : 1510, kb = d->bt709 ? 1900 : 1927;
 	const int kgu = d->bt709 ? 192 : 168, kgv = d->bt709 ? 479 : 585;
@@ -360,6 +386,14 @@ static void dtm_measure(const struct dtm_desc *d)
 			sr += clamp(R, 0, 1 << 20);
 			sg += clamp(G, 0, 1 << 20);
 			sb += clamp(B, 0, 1 << 20);
+			/* (the colourful ones: chroma |u| + |v| above ~6 %, luma above ~6 %) */
+			if (yy > 63000 && abs(u) + abs(v) > 63000) {
+				int o = dtm_hue_sector(u, v);
+
+				tu[o] += u;
+				tv[o] += v;
+				tn[o]++;
+			}
 			total++;
 			}
 		}
@@ -376,6 +410,30 @@ static void dtm_measure(const struct dtm_desc *d)
 	dtm_rgb[0] = (uint)(div_u64(sr, total) >> 10);
 	dtm_rgb[1] = (uint)(div_u64(sg, total) >> 10);
 	dtm_rgb[2] = (uint)(div_u64(sb, total) >> 10);
+	/* the dominant tone: the strongest three neighbouring hue sectors */
+	{
+		int o, best = 0;
+		u32 bn = 0, wn;
+
+		for (o = 0; o < 8; o++) {
+			wn = tn[(o + 7) & 7] + tn[o] + tn[(o + 1) & 7];
+			if (wn > bn) {
+				bn = wn;
+				best = o;
+			}
+		}
+		if (bn) {
+			s64 wu = tu[(best + 7) & 7] + tu[best] + tu[(best + 1) & 7];
+			s64 wv = tv[(best + 7) & 7] + tv[best] + tv[(best + 1) & 7];
+
+			dtm_tone[0] = (int)(div_s64(wu, bn) >> 10);
+			dtm_tone[1] = (int)(div_s64(wv, bn) >> 10);
+		} else {
+			dtm_tone[0] = 0;
+			dtm_tone[1] = 0;
+		}
+		dtm_tone[2] = (int)div_u64((u64)bn * 1000, total);
+	}
 	dtm_avg =(u32)((div_u64(lin, total) * 10000) >> 24);
 	/* the scene peak: the upper edge of the bin holding the peak_permille pixel */
 	for (pk = 0; pk < DTM_HIST - 1; pk++) {
@@ -1540,6 +1598,7 @@ static int dtm_start(int mode)
 	dtm_shown_kp.flags = 0;
 	memset(dtm_hist, 0, sizeof(dtm_hist));
 	memset(dtm_rgb, 0, sizeof(dtm_rgb));
+	memset(dtm_tone, 0, sizeof(dtm_tone));
 	memset(dtm_fh, 0, sizeof(dtm_fh));
 	dtm_fh_n = dtm_fl_q = dtm_floor_mn = 0;
 	dtm_fl_acc = 0;
