@@ -96,7 +96,7 @@
 #define DRM_FORMAT_ABGR2101010 0x30334241 /* 'AB30' */
 #endif
 
-#define DVFP_VERSION "2026.12.10.1"
+#define DVFP_VERSION "2026.12.10.2"
 
 namespace
 {
@@ -362,10 +362,94 @@ bool IsZidoo()
   }();
   return zidoo;
 }
+
+// The decoder's frames carry the MediaCodec presentation times (what the
+// session's jobs are matched by) only with vendor.media.mediahal.videodec.usepts=1.
+// Firmware v1.3.67 set it for good; v1.3.80 does not (it has
+// ro.vendor.zidoo.video.session_usepts for its own player), and FEL stopped at
+// the second frame. Set here for the FEL playback, the value before it back
+// at its end; where it cannot be set: the 8.1 conversion, as before.
+static constexpr const char* USEPTS_PROP = "vendor.media.mediahal.videodec.usepts";
+static std::mutex g_usePtsLock;
+static int g_usePtsUsers = 0;
+static bool g_usePtsSet = false;  // set to 1 here (not the firmware's)
+static std::string g_usePtsBefore; // its value before
+
+static std::string PropValue(const char* name)
+{
+  char v[PROP_VALUE_MAX] = {};
+  __system_property_get(name, v);
+  return v;
+}
+
+// the property set and read back (the property service answers asynchronously)
+static bool SetPropChecked(const char* name, const std::string& value)
+{
+  if (__system_property_set(name, value.c_str()) != 0)
+    return false;
+  for (int i = 0; i < 50; i++)
+  {
+    if (PropValue(name) == value)
+      return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return false;
+}
+
+// usepts is 1 or can be made so (tried, and put back)
+static bool ZidooUsePtsPossible()
+{
+  std::lock_guard<std::mutex> lock(g_usePtsLock);
+  const std::string now = PropValue(USEPTS_PROP);
+  if (now == "1" || g_usePtsSet)
+    return true;
+  if (!SetPropChecked(USEPTS_PROP, "1"))
+  {
+    LOGW("Zidoo FEL needs %s=1 (it is '%s', session_usepts '%s') and it cannot be set", USEPTS_PROP, now.c_str(),
+         PropValue("ro.vendor.zidoo.video.session_usepts").c_str());
+    return false;
+  }
+  SetPropChecked(USEPTS_PROP, now);
+  return true;
+}
+
+// for a FEL session: usepts 1 (set here if it was not)
+static bool ZidooUsePtsAcquire()
+{
+  std::lock_guard<std::mutex> lock(g_usePtsLock);
+  if (g_usePtsUsers++ > 0 || PropValue(USEPTS_PROP) == "1")
+    return true;
+  g_usePtsBefore = PropValue(USEPTS_PROP);
+  if (!SetPropChecked(USEPTS_PROP, "1"))
+  {
+    g_usePtsUsers--;
+    LOGW("%s cannot be set to 1: no FEL composition", USEPTS_PROP);
+    return false;
+  }
+  g_usePtsSet = true;
+  LOGI("%s set to 1 for the FEL playback (it was '%s')", USEPTS_PROP, g_usePtsBefore.c_str());
+  return true;
+}
+
+// the FEL session's end: the value before it back (when it was set here)
+static void ZidooUsePtsRelease()
+{
+  std::lock_guard<std::mutex> lock(g_usePtsLock);
+  if (g_usePtsUsers <= 0 || --g_usePtsUsers > 0 || !g_usePtsSet)
+    return;
+  g_usePtsSet = false;
+  if (SetPropChecked(USEPTS_PROP, g_usePtsBefore))
+    LOGI("%s back to '%s'", USEPTS_PROP, g_usePtsBefore.c_str());
+  else
+    LOGW("%s could not be set back to '%s'", USEPTS_PROP, g_usePtsBefore.c_str());
+}
 #else
 bool IsZidoo()
 {
   return false;
+}
+static void ZidooUsePtsRelease()
+{
 }
 #endif
 
@@ -1142,6 +1226,7 @@ private:
   // Zidoo: the session (/dev/dvfel of the GPU thread, the owner file: the EL
   // thread uses it too) and its generation
   bool m_zidoo{false};
+  bool m_zUsePts{false}; // the usepts setting held for this session (ZidooUsePtsRelease at Stop)
   std::atomic<int> m_zDev{-1};
   std::atomic<uint32_t> m_zGen{0};
   std::atomic<bool> m_zFatal{false};
@@ -1707,6 +1792,10 @@ bool dvfp::Start(int width, int height)
       LOGE("%dx%d: the Zidoo kernel module needs a width of a multiple of 32 up to 3840x2160", width, height);
       return false;
     }
+    // (before the decoder starts: it reads the setting at its start)
+    if (!ZidooUsePtsAcquire())
+      return false;
+    m_zUsePts = true;
     m_zidoo = true;
     m_zGen = 0;
     m_zFatal = false;
@@ -1717,6 +1806,8 @@ bool dvfp::Start(int width, int height)
     {
       m_gpuThread.join();
       m_zidoo = false;
+      m_zUsePts = false;
+      ZidooUsePtsRelease();
       LOGE("Zidoo FEL session failed to start, no FEL composition");
       return false;
     }
@@ -1847,6 +1938,12 @@ void dvfp::Stop()
     m_gpuThread.join();
   if (m_sc2DoneThread.joinable())
     m_sc2DoneThread.join();
+  if (m_zUsePts)
+  {
+    // the firmware's value back (the decoders started after this one read it)
+    m_zUsePts = false;
+    ZidooUsePtsRelease();
+  }
   if (m_sc2)
   {
     // the queued pictures go back; the one on display stays with the kernel
@@ -3901,18 +3998,16 @@ const char* dvfp_module_version(char* buf, size_t size)
 
 int dvfp_available(void)
 {
+#if DVFP_ZIDOO
   if (IsZidoo())
   {
-    // the decoder's frames carry the MediaCodec presentation times only with this firmware setting
-    char usepts[PROP_VALUE_MAX] = {};
-    __system_property_get("vendor.media.mediahal.videodec.usepts", usepts);
-    if (strcmp(usepts, "1"))
-    {
-      LOGW("Zidoo FEL needs vendor.media.mediahal.videodec.usepts=1 (it is '%s')", usepts);
+    // the decoder's frames carry the MediaCodec presentation times only with
+    // the usepts setting: on, or set for the playback (ZidooUsePtsAcquire)
+    if (!ZidooUsePtsPossible())
       return 0;
-    }
     return access(ION_DEV, R_OK) == 0;
   }
+#endif
   const std::string v = ReadLine("/sys/module/dvfel/version");
   // versions are dates (YYYY.MM.DD[.n]): compare as strings
   if (IsSc2()) // the Dolby Vision core composes: no GPU buffers (ION)
