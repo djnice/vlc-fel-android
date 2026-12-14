@@ -67,9 +67,13 @@ module_param(dtm_hl, uint, 0644);
 /* left out of the measurement: 1 the black bars (letterbox, pillarbox), 2 burned-in subtitles at the bottom; 3 both */
 static uint dtm_skip = 3;
 module_param(dtm_skip, uint, 0644);
-/* status: the last frame's measured area (double-write rows / columns), subtitle samples left out, time (us) */
-static uint dtm_area[4];
-static int dtm_area_n = 4;
+/*
+ * status: the last frame's measured area - rows top, bottom (end), columns left, right (end) of the double-write copy,
+ * its width and height, and which bars could be told (bit 0 top, 1 bottom, 2 left, 3 right: not one darker than
+ * DTM_BAR_MAX deep - a dark scene); subtitle samples left out, time (us)
+ */
+static uint dtm_area[7];
+static int dtm_area_n = 7;
 module_param_array(dtm_area, uint, &dtm_area_n, 0444);
 static uint dtm_sub_px, dtm_meas_us, dtm_hi;
 module_param(dtm_hi, uint, 0444);
@@ -210,16 +214,17 @@ static void dtm_find_bars(const u8 *y, const struct dtm_desc *d, u32 *a)
 
 	for (r = 0; r < h * DTM_BAR_MAX / 100 && dtm_row_dark(y + (size_t)r * d->ys, 0, w); r += 2)
 		;
-	a[0] = r < h * DTM_BAR_MAX / 100 ? r : 0;
+	a[6] = 0;
+	a[0] = r < h * DTM_BAR_MAX / 100 ? (a[6] |= 1, r) : 0;
 	for (r = h; r > h - h * DTM_BAR_MAX / 100 && dtm_row_dark(y + (size_t)(r - 1) * d->ys, 0, w); r -= 2)
 		;
-	a[1] = r > h - h * DTM_BAR_MAX / 100 ? r : h;
+	a[1] = r > h - h * DTM_BAR_MAX / 100 ? (a[6] |= 2, r) : h;
 	for (x = 0; x < w * DTM_BAR_MAX / 100 && dtm_col_dark(y, d->ys, x, a[0], a[1]); x += 2)
 		;
-	a[2] = x < w * DTM_BAR_MAX / 100 ? x : 0;
+	a[2] = x < w * DTM_BAR_MAX / 100 ? (a[6] |= 4, x) : 0;
 	for (x = w; x > w - w * DTM_BAR_MAX / 100 && dtm_col_dark(y, d->ys, x - 1, a[0], a[1]); x -= 2)
 		;
-	a[3] = x > w - w * DTM_BAR_MAX / 100 ? x : w;
+	a[3] = x > w - w * DTM_BAR_MAX / 100 ? (a[6] |= 8, x) : w;
 }
 
 /* flank: within this many samples of a subtitle's stroke, on both sides, the picture is dark (its outline, the scene) */
@@ -263,7 +268,7 @@ static void dtm_measure(const struct dtm_desc *d)
 	int ms = READ_ONCE(dtm_mstep);
 	u32 hist[DTM_HIST] = {0}, x, r, total = 0, step = ms > 0 ? min(ms, 8) : max(1u, (d->w + 959) / 960);
 	u32 pm = clamp(READ_ONCE(dtm_peak_permille), 500u, 1000u), target = READ_ONCE(dtm_target);
-	u32 g[DTM_OE_X], pk, pk_q, kf_q, diff = 0, area[4], sub_r, subs = 0, skip = READ_ONCE(dtm_skip);
+	u32 g[DTM_OE_X], pk, pk_q, kf_q, diff = 0, area[7], sub_r, subs = 0, skip = READ_ONCE(dtm_skip);
 	u64 t0 = ktime_get_ns();
 	const u8 *y, *uv;
 	unsigned long flags;
@@ -305,6 +310,9 @@ static void dtm_measure(const struct dtm_desc *d)
 	area[1] = d->h;
 	area[2] = 0;
 	area[3] = d->w;
+	area[4] = d->w;
+	area[5] = d->h;
+	area[6] = 0;
 	if (skip & 1)
 		dtm_find_bars(y, d, area);
 	sub_r = (skip & 2) ? area[1] - (area[1] - area[0]) / 4 : area[1];
