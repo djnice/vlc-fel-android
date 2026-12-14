@@ -18,7 +18,8 @@
  *     buffer through a kprobe on amvecm_matrix_process), else the newest ones; without fresh measurements
  *     (secure frames, no double-write copy) it hands the call to the stock algorithm.
  * Without HDR -> SDR conversion in the display path amvecm never asks, and nothing changes.
- * "dtm 2" only measures (a player's analyzer: dtm_hist, dtm_avg, dtm_peak), without the algorithm.
+ * "dtm 2" only measures (a player's analyzer: dtm_hist, dtm_avg, dtm_peak; its subtitles' colour: dtm_rgb, dtm_cuts),
+ * without the algorithm.
  * "dtm 3 <nits>": HDR10 output; "dtm 5 <nits>": Dolby Vision through the box's Dolby core (HDR10 output), then our
  * curve (see the mode 5 section below).
  */
@@ -68,6 +69,13 @@ static int dtm_hist_n = DTM_HIST;
 module_param_array(dtm_hist, uint, &dtm_hist_n, 0444);
 static uint dtm_avg;			/* nits: the last frame's average max(R,G,B) in linear light */
 module_param(dtm_avg, uint, 0444);
+/*
+ * the last frame's average colour: R', G', B' (the stream's own transfer - PQ, HLG or SDR gamma - 0..1023), for a
+ * player's subtitles in the scene's colour (djnice/cinefuze#24); with dtm_cuts a player changes them at a cut
+ */
+static uint dtm_rgb[3];
+static int dtm_rgb_n = 3;
+module_param_array(dtm_rgb, uint, &dtm_rgb_n, 0444);
 static uint dtm_target;			/* nits -> SDR 1.0, from the player */
 module_param(dtm_target, uint, 0444);
 static ulong dtm_frames, dtm_cuts, dtm_skipped, dtm_dropped, dtm_calls, dtm_matched, dtm_newest, dtm_stock;
@@ -98,7 +106,11 @@ static int dtm_newest_i = -1;
 static DEFINE_SPINLOCK(dtm_tag_lock);
 static phys_addr_t dtm_shown;		/* buffer of the frame going up */
 
-struct dtm_desc { phys_addr_t y, uv; u32 w, h, ys, yr, uvs; };
+/*
+ * a decoded picture's double-write copy: w x h of it (a 4K picture's is a quarter of it, 960 wide, on the S928X), fw
+ * the decoded picture's own width (the base layer / enhancement layer choice: the EL's copy is wider than the BL's)
+ */
+struct dtm_desc { phys_addr_t y, uv; u32 w, h, ys, yr, uvs, fw; bool bt709; };
 static struct dtm_desc dtm_ring[DTM_MRING];
 static unsigned int dtm_head, dtm_tail;
 static DEFINE_SPINLOCK(dtm_ring_lock);
@@ -155,15 +167,25 @@ static void dtm_measure(const struct dtm_desc *d)
 	u32 g[DTM_OE_X], pk, pk_q, kf_q, diff = 0;
 	const u8 *y, *uv;
 	unsigned long flags;
-	u64 acc = 0, lin = 0;
+	u64 acc = 0, lin = 0, sr = 0, sg = 0, sb = 0;
+	/* YCbCr -> R'G'B' (x1024): BT.2020 NCL, or BT.709 (an SDR stream's: the colour's average only, the peak is HDR's) */
+	const int kr = d->bt709 ? 1613 : 1510, kb = d->bt709 ? 1900 : 1927;
+	const int kgu = d->bt709 ? 192 : 168, kgv = d->bt709 ? 479 : 585;
 	bool cut;
 	int i;
 
-	if (d->w * 3 < dtm_maxw * 2) {	/* a Dolby Vision enhancement layer's frame (FEL: 1080p beside the 4K base) */
+	/*
+	 * a Dolby Vision enhancement layer's frame (FEL: 1080p beside the 4K base) - by the decoded width: the base layer's
+	 * double-write copy is the narrower one (960 beside the EL's 1920: the EL measured as the film, a flat mid grey)
+	 */
+	if (d->fw * 3 < dtm_maxw * 2) {
 		dtm_skipped++;
 		return;
 	}
-	dtm_maxw = max(dtm_maxw, d->w);
+	/* (the EL's frame can come first: the base layer's, wider, starts the film again - a cut) */
+	if (dtm_maxw && d->fw * 2 > dtm_maxw * 3)
+		dtm_have_prev = false;
+	dtm_maxw = max(dtm_maxw, d->fw);
 	if ((DTM_MAPS(dtm_on) && !target) || !pfn_valid(PHYS_PFN(d->y)) || !pfn_valid(PHYS_PFN(d->y + ylen - 1)) ||
 	    !pfn_valid(PHYS_PFN(d->uv)) || !pfn_valid(PHYS_PFN(d->uv + uvlen - 1)) ||
 	    codec_mm_video_tvp_enabled()) {
@@ -179,12 +201,15 @@ static void dtm_measure(const struct dtm_desc *d)
 
 		for (x = 0; x < d->w; x += step) {
 			const u8 *c = cl + (x & ~1u);
-			/* NV21: Cr first; 2^20 scale: y = (Y-16)/219, c = (C-128)/224; BT.2020 NCL */
+			/* NV21: Cr first; 2^20 scale: y = (Y-16)/219, c = (C-128)/224 */
 			int yy = (yl[x] - 16) * 4788, v = (c[0] - 128) * 4681, u = (c[1] - 128) * 4681;
-			int R = yy + ((v * 1510) >> 10), B = yy + ((u * 1927) >> 10);
-			int G = yy - ((u * 168) >> 10) - ((v * 585) >> 10);
+			int R = yy + ((v * kr) >> 10), B = yy + ((u * kb) >> 10);
+			int G = yy - ((u * kgu) >> 10) - ((v * kgv) >> 10);
 
 			hist[clamp(max3(R, G, B) >> 13, 0, DTM_HIST - 1)]++;
+			sr += clamp(R, 0, 1 << 20);
+			sg += clamp(G, 0, 1 << 20);
+			sb += clamp(B, 0, 1 << 20);
 			total++;
 		}
 	}
@@ -194,7 +219,10 @@ static void dtm_measure(const struct dtm_desc *d)
 	for (i = 0; i < DTM_HIST; i++)
 		lin += (u64)hist[i] * (dtm_lin_from_pq(i * 512 + 256) >> 8);
 	memcpy(dtm_hist, hist, sizeof(dtm_hist));
-	dtm_avg = (u32)((div_u64(lin, total) * 10000) >> 24);
+	dtm_rgb[0] = (uint)(div_u64(sr, total) >> 10);
+	dtm_rgb[1] = (uint)(div_u64(sg, total) >> 10);
+	dtm_rgb[2] = (uint)(div_u64(sb, total) >> 10);
+	dtm_avg =(u32)((div_u64(lin, total) * 10000) >> 24);
 	/* the scene peak: the upper edge of the bin holding the peak_permille pixel */
 	for (pk = 0; pk < DTM_HIST - 1; pk++) {
 		acc += hist[pk];
@@ -311,6 +339,11 @@ static int dtm_ready_pre(struct kprobe *kp, struct pt_regs *regs)
 	d->ys = c0->width;
 	d->yr = c0->height;
 	d->uvs = c1->width;
+	d->fw = vf->compWidth ? vf->compWidth : vf->width;
+	/* (signal_type: bit 24 colour description present, bits 0-7 matrix coefficients - 9/10 BT.2020; without one an
+	 * HD picture is BT.709) */
+	d->bt709 = (vf->signal_type >> 24 & 1) ? ((vf->signal_type & 0xff) != 9 && (vf->signal_type & 0xff) != 10)
+					       : (vf->compHeight ? vf->compHeight : vf->height) <= 1088;
 	spin_unlock_irqrestore(&dtm_ring_lock, flags);
 	queue_work(dtm_wq, &dtm_work);
 	return 0;
@@ -1315,6 +1348,7 @@ static int dtm_start(int mode)
 	dtm_shown_kp.addr = NULL;
 	dtm_shown_kp.flags = 0;
 	memset(dtm_hist, 0, sizeof(dtm_hist));
+	memset(dtm_rgb, 0, sizeof(dtm_rgb));
 	dtm_peak = dtm_smooth = dtm_avg = 0;
 	if (DTM_MAPS(mode)) {
 		ret = register_kprobe(&dtm_shown_kp);
