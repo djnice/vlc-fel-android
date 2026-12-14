@@ -56,8 +56,25 @@ static uint dtm_fall = 6;		/* fall per frame, /256 of the difference */
 module_param(dtm_fall, uint, 0644);
 static uint dtm_cut_permille = 600;	/* histogram change (sum |a-b| / 2 / total) that is a scene cut */
 module_param(dtm_cut_permille, uint, 0644);
-static int dtm_mstep = 2;		/* sample every n-th pixel and row */
+static int dtm_mstep = 2;		/* sample every n-th pixel and row; 0: about 960 a row (a 4K copy's every pixel: ~3x the time) */
 module_param(dtm_mstep, int, 0644);
+/*
+ * small highlights: this share (%) of the way from the dtm_peak_permille point to the 99.99 % point is added to the
+ * scene peak, so a few bright pixels (a lamp, a specular) are not clipped flat. 0: the per mille point alone
+ */
+static uint dtm_hl = 25;
+module_param(dtm_hl, uint, 0644);
+/* left out of the measurement: 1 the black bars (letterbox, pillarbox), 2 burned-in subtitles at the bottom; 3 both */
+static uint dtm_skip = 3;
+module_param(dtm_skip, uint, 0644);
+/* status: the last frame's measured area (double-write rows / columns), subtitle samples left out, time (us) */
+static uint dtm_area[4];
+static int dtm_area_n = 4;
+module_param_array(dtm_area, uint, &dtm_area_n, 0444);
+static uint dtm_sub_px, dtm_meas_us, dtm_hi;
+module_param(dtm_hi, uint, 0444);
+module_param(dtm_sub_px, uint, 0444);
+module_param(dtm_meas_us, uint, 0444);
 static int dtm_log;			/* frames between dmesg lines, 0 = off */
 module_param(dtm_log, int, 0644);
 
@@ -159,12 +176,95 @@ static u32 dtm_nits(u32 q)
 	return (u32)((dtm_lin_from_pq(q) * 10000 + (DTM_LIN_MAX >> 1)) >> 32);
 }
 
+/* black: an 8-bit luma below this (PQ ~0.07, a quarter nit; SDR near black) */
+#define DTM_BLACK	32
+/* a bar is at most this share (%) of the picture on a side - more is a dark scene, not a bar */
+#define DTM_BAR_MAX	30
+
+/* a row (every 4th sample) at least 85 % black: a bar's, burned-in subtitles in it too */
+static bool dtm_row_dark(const u8 *l, u32 x0, u32 x1)
+{
+	u32 x, n = 0, dk = 0;
+
+	for (x = x0; x < x1; x += 4, n++)
+		dk += l[x] < DTM_BLACK;
+	return n && dk * 100 >= n * 85;
+}
+
+static bool dtm_col_dark(const u8 *y, u32 ys, u32 x, u32 r0, u32 r1)
+{
+	u32 r, n = 0, dk = 0;
+
+	for (r = r0; r < r1; r += 4, n++)
+		dk += y[(size_t)r * ys + x] < DTM_BLACK;
+	return n && dk * 100 >= n * 85;
+}
+
+/*
+ * The picture inside its black bars: a[0..1] rows top / bottom (end), a[2..3] columns left / right (end) of the
+ * double-write copy. A side darker than DTM_BAR_MAX deep is a dark scene's, not a bar: none there.
+ */
+static void dtm_find_bars(const u8 *y, const struct dtm_desc *d, u32 *a)
+{
+	u32 w = d->w, h = d->h, r, x;
+
+	for (r = 0; r < h * DTM_BAR_MAX / 100 && dtm_row_dark(y + (size_t)r * d->ys, 0, w); r += 2)
+		;
+	a[0] = r < h * DTM_BAR_MAX / 100 ? r : 0;
+	for (r = h; r > h - h * DTM_BAR_MAX / 100 && dtm_row_dark(y + (size_t)(r - 1) * d->ys, 0, w); r -= 2)
+		;
+	a[1] = r > h - h * DTM_BAR_MAX / 100 ? r : h;
+	for (x = 0; x < w * DTM_BAR_MAX / 100 && dtm_col_dark(y, d->ys, x, a[0], a[1]); x += 2)
+		;
+	a[2] = x < w * DTM_BAR_MAX / 100 ? x : 0;
+	for (x = w; x > w - w * DTM_BAR_MAX / 100 && dtm_col_dark(y, d->ys, x - 1, a[0], a[1]); x -= 2)
+		;
+	a[3] = x > w - w * DTM_BAR_MAX / 100 ? x : w;
+}
+
+/* flank: within this many samples of a subtitle's stroke, on both sides, the picture is dark (its outline, the scene) */
+static uint dtm_sub_flank = 10;
+module_param(dtm_sub_flank, uint, 0644);
+/* a subtitle's stroke is at least this bright (8-bit luma: PQ ~0.46, ~60 nits; SDR a light grey) */
+static uint dtm_sub_min = 117;
+module_param(dtm_sub_min, uint, 0644);
+
+/*
+ * A burned-in subtitle's sample (the subtitle zone only): white or yellow, bright, and a thin stroke - dark within
+ * dtm_sub_flank on both sides, across or up and down (its outline or the scene behind). A lamp or a sunlit patch is
+ * wider than that and stays in.
+ */
+static bool dtm_sub_stroke(const u8 *y, const struct dtm_desc *d, const u8 *c, u32 x, u32 r, const u32 *a)
+{
+	const u8 *yl = y + (size_t)r * d->ys;
+	int v = yl[x], lim = v / 2, k, fl = clamp(READ_ONCE(dtm_sub_flank), 1u, 12u);
+	bool lo = false, hi = false;
+
+	/* (NV21: Cr, Cb) white: no colour; yellow: red a little, blue well below */
+	if (v < (int)READ_ONCE(dtm_sub_min) || c[0] > 128 + 24 || c[0] < 128 - 24 || c[1] > 128 + 16)
+		return false;
+	for (k = 1; k <= fl; k++) {
+		lo |= x >= k && yl[x - k] < lim;
+		hi |= x + k < d->w && yl[x + k] < lim;
+	}
+	if (lo && hi)
+		return true;
+	lo = hi = false;
+	for (k = 1; k <= fl; k++) {
+		lo |= r >= k && yl[(long)x - (long)k * d->ys] < lim;
+		hi |= r + k < d->h && yl[(long)x + (long)k * d->ys] < lim;
+	}
+	return lo && hi;
+}
+
 static void dtm_measure(const struct dtm_desc *d)
 {
 	size_t ylen = (size_t)d->ys * d->yr, uvlen = (size_t)d->uvs * (d->yr / 2);
-	u32 hist[DTM_HIST] = {0}, x, r, total = 0, step = clamp(READ_ONCE(dtm_mstep), 1, 8);
+	int ms = READ_ONCE(dtm_mstep);
+	u32 hist[DTM_HIST] = {0}, x, r, total = 0, step = ms > 0 ? min(ms, 8) : max(1u, (d->w + 959) / 960);
 	u32 pm = clamp(READ_ONCE(dtm_peak_permille), 500u, 1000u), target = READ_ONCE(dtm_target);
-	u32 g[DTM_OE_X], pk, pk_q, kf_q, diff = 0;
+	u32 g[DTM_OE_X], pk, pk_q, kf_q, diff = 0, area[4], sub_r, subs = 0, skip = READ_ONCE(dtm_skip);
+	u64 t0 = ktime_get_ns();
 	const u8 *y, *uv;
 	unsigned long flags;
 	u64 acc = 0, lin = 0, sr = 0, sg = 0, sb = 0;
@@ -196,13 +296,34 @@ static void dtm_measure(const struct dtm_desc *d)
 	uv = phys_to_virt(d->uv);
 	codec_mm_dma_flush((void *)y, ylen, DMA_FROM_DEVICE);
 	codec_mm_dma_flush((void *)uv, uvlen, DMA_FROM_DEVICE);
-	for (r = 0; r < d->h; r += step) {
+	/*
+	 * the picture inside its black bars (Tesseract VP's idea: the bars and burned-in subtitles don't count): the bars'
+	 * black left out of the average and the percentiles, subtitles in them with it; in the picture's lower quarter the
+	 * strokes of burned-in white / yellow subtitles too (a 200-nit line over a 20-nit night scene set its peak)
+	 */
+	area[0] = 0;
+	area[1] = d->h;
+	area[2] = 0;
+	area[3] = d->w;
+	if (skip & 1)
+		dtm_find_bars(y, d, area);
+	sub_r = (skip & 2) ? area[1] - (area[1] - area[0]) / 4 : area[1];
+	for (r = area[0]; r < area[1]; r += step) {
 		const u8 *yl = y + (size_t)r * d->ys, *cl = uv + (size_t)(r / 2) * d->uvs;
 
-		for (x = 0; x < d->w; x += step) {
+		for (x = area[2]; x < area[3]; x += step) {
 			const u8 *c = cl + (x & ~1u);
+			int yy, v, u;
+
+			if (r >= sub_r && dtm_sub_stroke(y, d, c, x, r, area)) {
+				subs++;
+				continue;
+			}
 			/* NV21: Cr first; 2^20 scale: y = (Y-16)/219, c = (C-128)/224 */
-			int yy = (yl[x] - 16) * 4788, v = (c[0] - 128) * 4681, u = (c[1] - 128) * 4681;
+			yy = (yl[x] - 16) * 4788;
+			v = (c[0] - 128) * 4681;
+			u = (c[1] - 128) * 4681;
+			{
 			int R = yy + ((v * kr) >> 10), B = yy + ((u * kb) >> 10);
 			int G = yy - ((u * kgu) >> 10) - ((v * kgv) >> 10);
 
@@ -211,8 +332,12 @@ static void dtm_measure(const struct dtm_desc *d)
 			sg += clamp(G, 0, 1 << 20);
 			sb += clamp(B, 0, 1 << 20);
 			total++;
+			}
 		}
 	}
+	memcpy(dtm_area, area, sizeof(dtm_area));
+	dtm_sub_px = subs;
+	dtm_meas_us = (u32)div_u64(ktime_get_ns() - t0, 1000);
 	if (!total)
 		return;
 	/* the analyzer's figures: the histogram and the average (bin centres in linear light) */
@@ -230,6 +355,16 @@ static void dtm_measure(const struct dtm_desc *d)
 			break;
 	}
 	pk_q = (pk + 1) * 512;
+	/* small highlights: part of the way up to the 99.99 % point (dtm_hl) */
+	{
+		u32 hb = pk, hl = min(READ_ONCE(dtm_hl), 100u);
+
+		while (hb < DTM_HIST - 1 && acc * 10000 < (u64)total * 9999)
+			acc += hist[++hb];
+		dtm_hi = dtm_nits((hb + 1) * 512);
+		if (hl && hb > pk)
+			pk_q += (hb - pk) * 512 * hl / 100;
+	}
 	/* the knee floor: the bin holding the dtm_auto_knee per mille pixel */
 	{
 		u32 kb, akp = clamp(READ_ONCE(dtm_auto_knee), 500u, 999u);
