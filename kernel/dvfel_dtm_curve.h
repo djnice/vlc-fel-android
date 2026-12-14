@@ -85,16 +85,20 @@ static inline u64 dtm_lin_from_nits(u32 nits)
  * there - the scene's bulk kept 1:1 (its histogram's 98 %, smoothed), up to 90 % of the target. Returns KS (Q16).
  * A knee above BT.2390's (1.5 * maxlum - 0.5) would make the spline overshoot the target and clip the highlights above:
  * its slope at the knee is then cut to 3 * (maxlum - KS) / (1 - KS) (Fritsch-Carlson: monotonic, the top reached at
- * the peak, a harder roll-off instead of a clip).
+ * the peak, a harder roll-off instead of a clip). fl_q (PQ Q16, 0: none): a raised black floor (a film mastered with
+ * its black above 0) taken off by fl_pct %: below it fully, fading out (squared) up to 3x its PQ.
  */
 static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u32 p_nits, int knee, int shadow,
-			    u32 ksf)
+			    u32 ksf, u32 fl_q, u32 fl_pct)
 {
 	u32 p_q = dtm_pq_from_lin(dtm_lin_from_nits(p_nits));
 	s64 maxlum, ks, e1, e2, t, t2, t3, h00, h10, h01, m0;
-	u64 lout, y, g;
+	u64 lout, y, g, fl_lin = 0;
 	int i;
 
+	/* the black floor taken off: fl_pct % of it, below it fully, fading out up to 3x its PQ */
+	if (fl_q && fl_pct)
+		fl_lin = dtm_lin_from_pq(fl_q) * min(fl_pct, 100u) / 100;
 	if (lw_q <= p_q)
 		lw_q = p_q;
 	maxlum = ((s64)p_q << 16) / lw_q;
@@ -144,6 +148,12 @@ static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u
 		if (e2 < 0)
 			e2 = 0;
 		lout = dtm_lin_from_pq((u32)((e2 * lw_q) >> 16));
+		if (fl_lin && pqx[i] < 3 * fl_q) {
+			u64 s = pqx[i] <= fl_q ? 65536 : (u64)(3 * fl_q - pqx[i]) * 65536 / (2 * fl_q);
+			u64 cut = (fl_lin * ((s * s) >> 16)) >> 16;
+
+			lout = lout > cut ? lout - cut : 0;
+		}
 		/* y in SDR full scale: Lout / P */
 		y = lout * 10000 / p_nits;
 		if (shadow && pqx[i] < DTM_SHADOW_PQ) {

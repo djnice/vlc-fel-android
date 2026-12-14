@@ -169,10 +169,28 @@ static int dtm_white;
 module_param(dtm_white, int, 0644);
 static u32 dtm_kf;			/* smoothed knee floor, PQ Q16 */
 
+/*
+ * Auto black floor (Tesseract VP's idea): a film mastered with its black raised (a grey veil over every dark scene)
+ * is brought down gently - learned over the title, never shot by shot, so a foggy or a night scene stays as graded.
+ * Every frame's darkest 0.5 % (its max(R',G',B'), PQ in 1/512 steps up to 0.125; bars and burned-in subtitles left
+ * out) goes into a histogram of the title's frames; once 240 frames with dark parts were seen, the floor is its 10 %
+ * point (inserted black frames, a black logo: under it), capped at PQ 0.12 and eased in; dtm_floor % of it taken off
+ * by the curve (dtm_gains), with HDR10 / HDR10+ (modes 1 and 3: the Dolby core maps a Dolby Vision film's black).
+ */
+#define DTM_FL_BINS	64
+#define DTM_FL_MAX	7864	/* PQ 0.12 */
+static uint dtm_floor = 70;
+module_param(dtm_floor, uint, 0644);
+static uint dtm_floor_mn;		/* status: the title's floor now, milli-nits */
+module_param(dtm_floor_mn, uint, 0444);
+static u32 dtm_fh[DTM_FL_BINS], dtm_fh_n, dtm_fl_q;
+static u64 dtm_fl_acc;			/* dtm_fl_q << 8, eased */
+
 static void dtm_curve(u32 *g, u32 lw_q, u32 target)
 {
 	dtm_gains(g, dtm_x, dtm_pqx, lw_q, clamp(target, 100u, 10000u), READ_ONCE(dtm_knee), READ_ONCE(dtm_shadow),
-		  READ_ONCE(dtm_auto_knee) ? READ_ONCE(dtm_kf) : 0);
+		  READ_ONCE(dtm_auto_knee) ? READ_ONCE(dtm_kf) : 0,
+		  (dtm_on == 1 || dtm_on == 3) ? READ_ONCE(dtm_fl_q) : 0, READ_ONCE(dtm_floor));
 }
 
 static u32 dtm_nits(u32 q)
@@ -267,6 +285,7 @@ static void dtm_measure(const struct dtm_desc *d)
 	size_t ylen = (size_t)d->ys * d->yr, uvlen = (size_t)d->uvs * (d->yr / 2);
 	int ms = READ_ONCE(dtm_mstep);
 	u32 hist[DTM_HIST] = {0}, x, r, total = 0, step = ms > 0 ? min(ms, 8) : max(1u, (d->w + 959) / 960);
+	u32 lowh[DTM_FL_BINS] = {0};
 	u32 pm = clamp(READ_ONCE(dtm_peak_permille), 500u, 1000u), target = READ_ONCE(dtm_target);
 	u32 g[DTM_OE_X], pk, pk_q, kf_q, diff = 0, area[7], sub_r, subs = 0, skip = READ_ONCE(dtm_skip);
 	u64 t0 = ktime_get_ns();
@@ -336,6 +355,8 @@ static void dtm_measure(const struct dtm_desc *d)
 			int G = yy - ((u * kgu) >> 10) - ((v * kgv) >> 10);
 
 			hist[clamp(max3(R, G, B) >> 13, 0, DTM_HIST - 1)]++;
+			if (max3(R, G, B) < (DTM_FL_BINS << 11))
+				lowh[max(max3(R, G, B), 0) >> 11]++;
 			sr += clamp(R, 0, 1 << 20);
 			sg += clamp(G, 0, 1 << 20);
 			sb += clamp(B, 0, 1 << 20);
@@ -372,6 +393,32 @@ static void dtm_measure(const struct dtm_desc *d)
 		dtm_hi = dtm_nits((hb + 1) * 512);
 		if (hl && hb > pk)
 			pk_q += (hb - pk) * 512 * hl / 100;
+	}
+	/* the black floor: this frame's darkest 0.5 % into the title's histogram, the title's floor from it */
+	{
+		u64 a3 = 0;
+		u32 fb, tb;
+
+		for (fb = 0; fb < DTM_FL_BINS; fb++) {
+			a3 += lowh[fb];
+			if (a3 * 1000 >= (u64)total * 5)
+				break;
+		}
+		if (fb < DTM_FL_BINS) {
+			dtm_fh[fb]++;
+			dtm_fh_n++;
+		}
+		if (dtm_fh_n >= 240) {
+			for (a3 = 0, tb = 0; tb < DTM_FL_BINS - 1; tb++) {
+				a3 += dtm_fh[tb];
+				if (a3 * 10 >= dtm_fh_n)
+					break;
+			}
+			/* (the bin's lower edge: the darker side) */
+			dtm_fl_acc += div_s64(((s64)min(tb * 128, (u32)DTM_FL_MAX) << 8) - (s64)dtm_fl_acc, 512);
+			dtm_fl_q = (u32)(dtm_fl_acc >> 8);
+			dtm_floor_mn = (u32)((dtm_lin_from_pq(dtm_fl_q) * 10000000ULL) >> 32);
+		}
 	}
 	/* the knee floor: the bin holding the dtm_auto_knee per mille pixel */
 	{
@@ -1492,6 +1539,9 @@ static int dtm_start(int mode)
 	dtm_shown_kp.flags = 0;
 	memset(dtm_hist, 0, sizeof(dtm_hist));
 	memset(dtm_rgb, 0, sizeof(dtm_rgb));
+	memset(dtm_fh, 0, sizeof(dtm_fh));
+	dtm_fh_n = dtm_fl_q = dtm_floor_mn = 0;
+	dtm_fl_acc = 0;
 	dtm_peak = dtm_smooth = dtm_avg = 0;
 	if (DTM_MAPS(mode)) {
 		ret = register_kprobe(&dtm_shown_kp);
