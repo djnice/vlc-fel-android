@@ -19,7 +19,9 @@ case "$what" in
 esac
 n=0
 for name in surfaceflinger $(ls /proc/*/cmdline 2>/dev/null | while read -r f; do
-        c=$( { tr '\0' ' ' < "$f"; } 2>/dev/null )
+        # (cat first: toybox's tr never ends on a process that went away after the open - the boot hung here once,
+        # no module loaded, 2026-12-15)
+        c=$(cat "$f" 2>/dev/null | tr '\0' ' ')
         case "$c" in */android.hardware.graphics.composer*) basename "${c%% *}" ;; esac
     done | sort -u); do
     for pid in $(pidof "$name"); do
