@@ -927,7 +927,7 @@ static void dtm_stage_vsync(void)
 	}
 }
 
-/* vsync (dtm_alg) */
+/* vsync (dtm_osd_ret, dtm_alg) */
 static void dtm_osd_vsync(void)
 {
 	int want = READ_ONCE(dtm_osd_want);
@@ -937,13 +937,79 @@ static void dtm_osd_vsync(void)
 	if (want < 0 || want == dtm_osd_have || !dtm_hdr_func)
 		return;
 	vi = get_current_vinfo();
-	if (!vi)
+	/* (between two output modes: the next vsync with one) */
+	if (!vi || vi->mode == VMODE_NULL || vi->mode == VMODE_INVALID)
 		return;
 	sel = (want ? SDR_HDR : HDR_BYPASS) | RGB_OSD;
 	dtm_hdr_func(OSD1_HDR, sel, vi, NULL, VPP_TOP0);
 	dtm_hdr_func(OSD3_HDR, sel, vi, NULL, VPP_TOP0);
-	dtm_osd_have = want;
+	WRITE_ONCE(dtm_osd_have, want);
 }
+
+/*
+ * The menus' planes follow amvecm_matrix_process, which the video driver runs in every vsync, with no video too:
+ * dtm_alg only runs while an HDR picture is converted. A player stops its video before it closes /dev/dvfel, so the
+ * bypass was never set and the menus stayed SDR -> HDR on an SDR output, hazy (2026-12-15, the .60). The probe
+ * outlives mode 3 until the bypass is set (dtm_osd_done: an HDMI mode switch at the same moment stops the vsyncs).
+ */
+static int dtm_osd_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	dtm_osd_vsync();
+	return 0;
+}
+static struct kretprobe dtm_osd_rp = { .kp.symbol_name = "amvecm_matrix_process", .handler = dtm_osd_ret, .maxactive = 4 };
+static bool dtm_osd_rp_on;		/* dtm_lock */
+
+/* dtm_lock held */
+static int dtm_osd_probe(void)
+{
+	int ret;
+
+	if (dtm_osd_rp_on)
+		return 0;
+	dtm_osd_rp.kp.addr = NULL;
+	dtm_osd_rp.kp.flags = 0;
+	ret = register_kretprobe(&dtm_osd_rp);
+	dtm_osd_rp_on = !ret;
+	return ret;
+}
+
+/* dtm_lock held, mode 3 off: the probe off once the planes are bypassed (false: not yet) */
+static bool dtm_osd_done(void)
+{
+	if (!dtm_osd_rp_on)
+		return true;
+	if (READ_ONCE(dtm_osd_have) != 0)
+		return false;
+	WRITE_ONCE(dtm_osd_want, -1);
+	unregister_kretprobe(&dtm_osd_rp);
+	dtm_osd_rp_on = false;
+	return true;
+}
+
+static void dtm_osd_fn(struct work_struct *w);
+static DECLARE_DELAYED_WORK(dtm_osd_work, dtm_osd_fn);
+static void dtm_osd_fn(struct work_struct *w)
+{
+	mutex_lock(&dtm_lock);
+	/* (mode 3 again meanwhile: the probe is its) */
+	if (dtm_on != 3) {
+		if (dtm_osd_done())
+			pr_info(DRV_NAME ": dtm: the menus' planes back to bypass\n");
+		else
+			schedule_delayed_work(&dtm_osd_work, msecs_to_jiffies(250));
+	}
+	mutex_unlock(&dtm_lock);
+}
+
+/* cat dtm_osd: wanted, set, and the menus' planes' HDR2_CTRL as the hardware holds it (S5: OSD1, OSD3) */
+static int dtm_osd_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "want %d have %d probe %d ctrl %08x %08x\n", READ_ONCE(dtm_osd_want),
+			 READ_ONCE(dtm_osd_have), dtm_osd_rp_on, aml_read_vcbus(0x6450), aml_read_vcbus(0x6c50));
+}
+static const struct kernel_param_ops dtm_osd_ops = { .get = dtm_osd_get };
+module_param_cb(dtm_osd, &dtm_osd_ops, NULL, 0444);
 
 /* the HDR10 infoframe: PQ, BT.2020, the target as the mastering peak and MaxCLL */
 static struct master_display_info_s dtm_md_hdr;
@@ -1494,6 +1560,9 @@ static int dtm_hdr_on(void)
 	ret = register_kprobe(&dtm_hf_kp);
 	if (ret)
 		goto no_hf;
+	ret = dtm_osd_probe();
+	if (ret)
+		goto no_osd;
 	/* the HDMI driver's HDR packet function, by its address (two drivers have a hdmitx_set_drm_pkt) */
 	dtm_md_make(clamp(READ_ONCE(dtm_target), 100u, 10000u));
 	{
@@ -1509,9 +1578,11 @@ static int dtm_hdr_on(void)
 	/* the stage as it is now: in the next vsync (dtm_alg; Amlogic's later setups bring their writes, ours follow) */
 	WRITE_ONCE(dtm_stage_pending, 1);
 	dtm_osd_have = -1;
-	dtm_osd_setup(true);	/* (applied by the next vsync's dtm_alg) */
+	dtm_osd_setup(true);	/* (applied by the next vsync's dtm_osd_ret) */
 	schedule_delayed_work(&dtm_pkt_work, 0);
 	return 0;
+no_osd:
+	unregister_kprobe(&dtm_hf_kp);
 no_hf:
 	unregister_kretprobe(&dtm_mtx_rp);
 no_mtx:
@@ -1529,7 +1600,9 @@ static void dtm_hdr_off(void)
 	unregister_kprobe(&dtm_hf_kp);
 	unregister_kretprobe(&dtm_mtx_rp);
 	unregister_kretprobe(&dtm_oetf_rp);
-	WRITE_ONCE(dtm_osd_want, -1);
+	/* (the menus' planes: our bypass still due - the probe stays until it is set) */
+	if (!dtm_osd_done())
+		schedule_delayed_work(&dtm_osd_work, msecs_to_jiffies(100));
 	/* SDR's packet now and again 0.5, 1.5, 3 s later (dtm_sdr_fn; dtm_on is not 3 any more by then) */
 	dtm_sdr_tries = 0;
 	schedule_delayed_work(&dtm_sdr_work, 0);
@@ -1540,12 +1613,15 @@ static void dtm_stop(void)
 {
 	if (!dtm_on)
 		return;
-	if (dtm_on == 3 && dtm_osd_have == 1) {
-		/* the menus' planes back to bypass while our hook still runs in the vsync (a playing video) */
+	if (dtm_on == 3 && dtm_osd_rp_on) {
+		int i;
+
+		/* the menus' planes back to bypass in the next vsync, video or not (dtm_osd_ret) */
 		dtm_osd_setup(false);
-		msleep(120);
-		if (dtm_osd_have != 0)
-			pr_warn(DRV_NAME ": dtm: the menus' planes stay SDR -> HDR until amvecm's next setup\n");
+		for (i = 0; i < 12 && READ_ONCE(dtm_osd_have) != 0; i++)
+			msleep(10);
+		if (READ_ONCE(dtm_osd_have) != 0)
+			pr_info(DRV_NAME ": dtm: no vsync now, the menus' planes' bypass set in the next one\n");
 	}
 	if (DTM_MAPS(dtm_on)) {
 		if (dtm_reg && READ_ONCE(dtm_reg->pre_hdr10_tmo_alg) == dtm_alg)
@@ -1807,6 +1883,16 @@ static void dtm_exit(void)
 	mutex_unlock(&dtm_lock);
 	/* (the works must not outlive the module: SDR's packet once more now if one was still due) */
 	cancel_delayed_work_sync(&dtm_pkt_work);
+	cancel_delayed_work_sync(&dtm_osd_work);
+	mutex_lock(&dtm_lock);
+	if (!dtm_osd_done()) {
+		msleep(100);
+		if (!dtm_osd_done()) {
+			unregister_kretprobe(&dtm_osd_rp);
+			dtm_osd_rp_on = false;
+		}
+	}
+	mutex_unlock(&dtm_lock);
 	if (cancel_delayed_work_sync(&dtm_sdr_work))
 		dtm_send_pkt(false);
 	if (dtm_wq)
