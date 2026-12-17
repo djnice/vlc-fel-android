@@ -1,0 +1,119 @@
+diff --git a/libvlc/src/org/videolan/libvlc/MediaPlayer.java b/libvlc/src/org/videolan/libvlc/MediaPlayer.java
+index eb9fae26..ecebde33 100644
+--- a/libvlc/src/org/videolan/libvlc/MediaPlayer.java
++++ b/libvlc/src/org/videolan/libvlc/MediaPlayer.java
+@@ -435,7 +435,7 @@ public class MediaPlayer extends VLCObject<MediaPlayer.Event> {
+     private boolean mPlaying = false;
+     private boolean mPlayRequested = false;
+     private boolean mListenAudioPlug = true;
+-    private int mVoutCount = 0;
++    private volatile int mVoutCount = 0; /* written by onEventNative(), not synchronized */
+     private boolean mAudioReset = false;
+     private String mAudioOutput = "android_audiotrack";
+     private String mAudioOutputDevice = null;
+@@ -1468,15 +1468,16 @@ public class MediaPlayer extends VLCObject<MediaPlayer.Event> {
+         super.setEventListener(listener);
+     }
+ 
++    /* Not synchronized, as dispatchEventFromNative(): native calls that send events are made with
++     * this object locked. */
+     @Override
+-    protected synchronized Event onEventNative(int eventType, long arg1, long arg2, float argf1, @Nullable String args1) {
++    protected Event onEventNative(int eventType, long arg1, long arg2, float argf1, @Nullable String args1) {
+         switch (eventType) {
+             case Event.MediaChanged:
+             case Event.Stopped:
+             case Event.EndReached:
+             case Event.EncounteredError:
+                 mVoutCount = 0;
+-                notify();
+             case Event.Opening:
+             case Event.Buffering:
+                 return new Event(eventType, argf1);
+@@ -1491,7 +1492,6 @@ public class MediaPlayer extends VLCObject<MediaPlayer.Event> {
+                 return new Event(eventType, argf1);
+             case Event.Vout:
+                 mVoutCount = (int) arg1;
+-                notify();
+ 
+                 /* Post on the main thread so that surfaces gets updated
+                  * after the event has been processed by the application.
+diff --git a/libvlc/src/org/videolan/libvlc/VLCObject.java b/libvlc/src/org/videolan/libvlc/VLCObject.java
+index 5ad46c40..82f173dd 100644
+--- a/libvlc/src/org/videolan/libvlc/VLCObject.java
++++ b/libvlc/src/org/videolan/libvlc/VLCObject.java
+@@ -31,10 +31,13 @@ import org.videolan.libvlc.interfaces.IVLCObject;
+ 
+ @SuppressWarnings("JniMissingFunction")
+ abstract class VLCObject<T extends AbstractVLCEvent> implements IVLCObject<T> {
++    /* Guards mEventListener and mHandler. Never held around a native call, see
++     * dispatchEventFromNative(). */
++    private final Object mEventLock = new Object();
+     private AbstractVLCEvent.Listener<T> mEventListener = null;
+     private Handler mHandler = null;
+     final ILibVLC mILibVLC;
+-    private int mNativeRefCount = 1;
++    private volatile int mNativeRefCount = 1; /* written with this object locked */
+ 
+     protected VLCObject(ILibVLC libvlc) {
+         mILibVLC = libvlc;
+@@ -87,7 +90,8 @@ abstract class VLCObject<T extends AbstractVLCEvent> implements IVLCObject<T> {
+                 setEventListener(null);
+         }
+         if (refCount == 0) {
+-            // detach events when not synchronized since onEvent is executed synchronized
++            // detach events when not synchronized: it waits for an event being dispatched,
++            // and onEventNative may be synchronized
+             nativeDetachEvents();
+             synchronized (this) {
+                 onReleaseNative();
+@@ -122,13 +126,15 @@ abstract class VLCObject<T extends AbstractVLCEvent> implements IVLCObject<T> {
+      * @param handler Handler in which events are sent. If null, a handler will be created running on the main thread
+      */
+     protected synchronized void setEventListener(AbstractVLCEvent.Listener<T> listener, Handler handler) {
+-        if (mHandler != null)
+-            mHandler.removeCallbacksAndMessages(null);
+-        mEventListener = listener;
+-        if (mEventListener == null)
+-            mHandler = null;
+-        else if (mHandler == null)
+-            mHandler = handler != null ? handler : new Handler(Looper.getMainLooper());
++        synchronized (mEventLock) {
++            if (mHandler != null)
++                mHandler.removeCallbacksAndMessages(null);
++            mEventListener = listener;
++            if (mEventListener == null)
++                mHandler = null;
++            else if (mHandler == null)
++                mHandler = handler != null ? handler : new Handler(Looper.getMainLooper());
++        }
+     }
+ 
+     /**
+@@ -152,8 +158,11 @@ abstract class VLCObject<T extends AbstractVLCEvent> implements IVLCObject<T> {
+     /* JNI */
+     @SuppressWarnings("unused") /* Used from JNI */
+     private long mInstance = 0;
+-    private synchronized void dispatchEventFromNative(int eventType, long arg1, long arg2, float argf1, @Nullable String args1) {
+-        if (isReleased())
++    /* Not synchronized: libvlc calls it with its event manager locked. A thread that has this
++     * object locked may be in a native call that sends an event itself, and so waits for the event
++     * manager (MediaPlayer.setAudioOutputDevice() does): both would wait for ever. */
++    private void dispatchEventFromNative(int eventType, long arg1, long arg2, float argf1, @Nullable String args1) {
++        if (mNativeRefCount == 0)
+             return;
+         final T event = onEventNative(eventType, arg1, arg2, argf1, args1);
+ 
+@@ -172,8 +181,10 @@ abstract class VLCObject<T extends AbstractVLCEvent> implements IVLCObject<T> {
+             }
+         }
+ 
+-        if (event != null && mEventListener != null && mHandler != null)
+-            mHandler.post(new EventRunnable(mEventListener, event));
++        synchronized (mEventLock) {
++            if (event != null && mEventListener != null && mHandler != null)
++                mHandler.post(new EventRunnable(mEventListener, event));
++        }
+     }
+     private native void nativeDetachEvents();
+ 
