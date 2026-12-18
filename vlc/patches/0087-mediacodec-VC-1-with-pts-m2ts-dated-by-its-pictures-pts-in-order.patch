@@ -1,0 +1,120 @@
+From 71898561786d49a1ec704f309e221e20e9d926cb Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Fri, 18 Dec 2026 09:22:53 +0000
+Subject: [PATCH] mediacodec: VC-1 with pts (m2ts) dated by its pictures' pts
+ in order, the skipped ones left out
+
+---
+ modules/codec/omxil/mediacodec.c | 61 ++++++++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+diff --git a/modules/codec/omxil/mediacodec.c b/modules/codec/omxil/mediacodec.c
+index e67286787b..0bddf88cab 100644
+--- a/modules/codec/omxil/mediacodec.c
++++ b/modules/codec/omxil/mediacodec.c
+@@ -647,6 +647,10 @@ struct decoder_sys_t
+             picture_sys_t** pp_inflight_pictures;
+             unsigned int i_inflight_pictures;
+             timestamp_fifo_t *timestamp_fifo;
++            /* VC-1 with pts (VC1PtsPut): the coded pictures' pts not yet given
++             * a picture, smallest first */
++            vlc_tick_t vc1_pts[64];
++            unsigned i_vc1_pts;
+             int i_mpeg_dar_num, i_mpeg_dar_den;
+             /* Dolby Vision: decided by the first access unit */
+             bool b_dovi_probe;
+@@ -748,6 +752,8 @@ static int Audio_ProcessOutput(decoder_t *, mc_api_out *, picture_t **,
+ 
+ static void DecodeFlushLocked(decoder_t *);
+ static void DropSkippedTimes(decoder_t *, int64_t);
++static void VC1PtsPut(decoder_t *, const block_t *);
++static vlc_tick_t VC1PtsGet(decoder_t *, vlc_tick_t);
+ static void DecodeFlush(decoder_t *);
+ static void StopMediaCodec(decoder_t *);
+ static void *OutThread(void *);
+@@ -1766,6 +1772,8 @@ static int Video_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
+             DropSkippedTimes(p_dec, p_out->buf.i_ts);
+         int64_t forced_ts = b_second_field ? VLC_TICK_INVALID
+                           : timestamp_FifoGet(p_sys->video.timestamp_fifo);
++        if (!b_second_field && forced_ts == VLC_TICK_INVALID && HasSkippedPictures(p_dec))
++            forced_ts = VC1PtsGet(p_dec, p_out->buf.i_ts);
+ 
+         if (!p_sys->b_has_format) {
+             msg_Warn(p_dec, "Buffers returned before output format is set, dropping frame");
+@@ -2593,6 +2601,56 @@ static void DropSkippedTimes(decoder_t *p_dec, int64_t i_ts)
+         timestamp_FifoGet(p_fifo);
+ }
+ 
++/* A VC-1 stream with pts (m2ts: a Blu-ray's): Amlogic's decoder (the .101,
++ * S905X4, Android 11 OMX) gives its pictures' times out of order and makes up
++ * some, where a skipped picture was (Ghosts of Girlfriends Past as m2ts: 3.944
++ * after 3.944423, 4.486 before 4.403) - 2-3 pictures a second "too late" and
++ * dropped (djnice/cinefuze#193, a Blu-ray's 1080p VC-1). The same stream as an
++ * MKV has dts only and is dated by the timestamp fifo: even. Here the coded
++ * pictures' own pts, in their order: each picture shown takes the smallest
++ * pending one. A skipped picture (a few bytes: "as the one before", the
++ * decoder gives none out) takes none: the one before stays on the screen for
++ * its time. A pts left behind (a picture the decoder dropped) goes once it is
++ * well behind the decoder's own time */
++#define VC1_SKIPPED_MAX 8
++static void VC1PtsPut(decoder_t *p_dec, const block_t *p_block)
++{
++    decoder_sys_t *p_sys = p_dec->p_sys;
++    if (p_block->i_pts <= VLC_TICK_INVALID || p_block->i_buffer <= VC1_SKIPPED_MAX
++     || (p_block->i_flags & BLOCK_FLAG_CSD))
++        return;
++    unsigned n = p_sys->video.i_vc1_pts;
++    /* (full: the oldest goes) */
++    if (n == ARRAY_SIZE(p_sys->video.vc1_pts))
++    {
++        memmove(&p_sys->video.vc1_pts[0], &p_sys->video.vc1_pts[1], --n * sizeof(vlc_tick_t));
++    }
++    unsigned i = n;
++    while (i > 0 && p_sys->video.vc1_pts[i - 1] > p_block->i_pts)
++    {
++        p_sys->video.vc1_pts[i] = p_sys->video.vc1_pts[i - 1];
++        i--;
++    }
++    p_sys->video.vc1_pts[i] = p_block->i_pts;
++    p_sys->video.i_vc1_pts = n + 1;
++}
++
++static vlc_tick_t VC1PtsGet(decoder_t *p_dec, vlc_tick_t i_dec_ts)
++{
++    decoder_sys_t *p_sys = p_dec->p_sys;
++    unsigned n = p_sys->video.i_vc1_pts;
++    unsigned i = 0;
++    /* (left behind: 300 ms before the decoder's time, the newest one kept) */
++    while (i + 1 < n && i_dec_ts > 0 && p_sys->video.vc1_pts[i] < i_dec_ts - VLC_TICK_FROM_MS(300))
++        i++;
++    if (i >= n)
++        return VLC_TICK_INVALID;
++    vlc_tick_t ts = p_sys->video.vc1_pts[i];
++    memmove(&p_sys->video.vc1_pts[0], &p_sys->video.vc1_pts[i + 1], (n - i - 1) * sizeof(vlc_tick_t));
++    p_sys->video.i_vc1_pts = n - i - 1;
++    return ts;
++}
++
+ static int Video_OnNewBlock(decoder_t *p_dec, block_t **pp_block)
+ {
+     decoder_sys_t *p_sys = p_dec->p_sys;
+@@ -2600,6 +2658,8 @@ static int Video_OnNewBlock(decoder_t *p_dec, block_t **pp_block)
+ 
+     timestamp_FifoPut(p_sys->video.timestamp_fifo,
+                       p_block->i_pts ? VLC_TICK_INVALID : p_block->i_dts);
++    if (HasSkippedPictures(p_dec))
++        VC1PtsPut(p_dec, p_block);
+ 
+     return 1;
+ }
+@@ -3696,6 +3756,7 @@ static void Video_OnFlush(decoder_t *p_dec)
+     decoder_sys_t *p_sys = p_dec->p_sys;
+ 
+     timestamp_FifoEmpty(p_sys->video.timestamp_fifo);
++    p_sys->video.i_vc1_pts = 0;
+     p_sys->video.i_field_prev_ts = VLC_TICK_INVALID;
+     p_sys->video.b_field_second = false;
+     /* a seek: the HDR10+ metadata of before it is not repeated (the key frame
+-- 
+2.47.3
+
