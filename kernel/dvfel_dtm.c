@@ -1344,8 +1344,15 @@ static void dtm5_setup(int n)
 }
 
 /*
+ * The Dolby core's SDR white (nits): what core 3 makes SDR full scale of, whatever the core's target. The target is not
+ * it - with the PQ table aimed at the raised target (4000) the TV's picture was blown out (the user, 12-18). "dtmp sdrw"
+ */
+static uint dtm5_sdr_white = 100;
+module_param(dtm5_sdr_white, uint, 0644);
+
+/*
  * The PQ table's full scale (nits) in mode 5: HDR10 output the target (our curve's top is the screen's peak); SDR output
- * the Dolby core's SDR target (its white) times the curve's full scale over the target (dtm_norm), at most 10000
+ * the Dolby core's SDR white times the curve's full scale over the target (dtm_norm), at most 10000
  */
 static u32 dtm5_scale(void)
 {
@@ -1353,7 +1360,7 @@ static u32 dtm5_scale(void)
 
 	if (!READ_ONCE(dtm5_sdr))
 		return t;
-	return min(clamp(READ_ONCE(dtm_dv_src), 100u, 10000u) * dtm_norm(t) / t, 10000u);
+	return clamp(clamp(READ_ONCE(dtm5_sdr_white), 10u, 10000u) * dtm_norm(t) / t, 10u, 10000u);
 }
 
 /* the output's kind or the Dolby core's target changed: the PQ table, the curve (L1's too) and the stage again */
@@ -1366,8 +1373,8 @@ static void dtm5_retarget_fn(struct work_struct *w)
 			  READ_ONCE(dtm_target));
 		atomic_inc(&dtm_par_gen);
 		WRITE_ONCE(dtm5_force, 1);
-		pr_info(DRV_NAME ": dtm 5: %s output, the Dolby core's target %u nits, PQ table to %u nits\n",
-			READ_ONCE(dtm5_sdr) ? "SDR" : "HDR10", dtm_dv_src, dtm5_scale());
+		pr_info(DRV_NAME ": dtm 5: %s output, the Dolby core's target %u nits, PQ table to %u nits (SDR white %u)\n",
+			READ_ONCE(dtm5_sdr) ? "SDR" : "HDR10", dtm_dv_src, dtm5_scale(), dtm5_sdr_white);
 	}
 	mutex_unlock(&dtm_lock);
 }
@@ -1862,6 +1869,13 @@ static int dtm_param(const char *name, int v)
 		if (v < 100 || v > 10000)
 			return -EINVAL;
 		WRITE_ONCE(dtm_dv_src, v);
+		if (dtm_on == 5)
+			schedule_work(&dtm5_retarget_work);
+	} else if (!strcmp(name, "sdrw")) {
+		/* mode 5, SDR output: the Dolby core's SDR white (dtm5_sdr_white) */
+		if (v < 10 || v > 10000)
+			return -EINVAL;
+		WRITE_ONCE(dtm5_sdr_white, v);
 		if (dtm_on == 5)
 			schedule_work(&dtm5_retarget_work);
 	} else if (!strcmp(name, "speed")) {
