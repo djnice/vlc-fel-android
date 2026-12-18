@@ -210,11 +210,25 @@ module_param(dtm_floor_mn, uint, 0444);
 static u32 dtm_fh[DTM_FL_BINS], dtm_fh_n, dtm_fl_q;
 static u64 dtm_fl_acc;			/* dtm_fl_q << 8, eased */
 
+/*
+ * Mode 5 with the Dolby core's SDR output (dtm5_sdr): the curve to the target as SDR white (as mode 1), on a full
+ * scale of at least DTM5_SDR_N nits - the stage's gains reach 4095 / 64 only - and the PQ table brings that full scale's
+ * target to the Dolby core's own SDR target (its white: core 3 makes SDR of 0..that), dtm5_scale
+ */
+#define DTM5_SDR_N	160
+static int dtm5_sdr;
+
+static u32 dtm_norm(u32 target)
+{
+	return (dtm_on == 5 && READ_ONCE(dtm5_sdr)) ? max(target, (u32)DTM5_SDR_N) : target;
+}
+
 static void dtm_curve(u32 *g, u32 lw_q, u32 target)
 {
-	dtm_gains(g, dtm_x, dtm_pqx, lw_q, clamp(target, 100u, 10000u), READ_ONCE(dtm_knee), READ_ONCE(dtm_shadow),
-		  READ_ONCE(dtm_auto_knee) ? READ_ONCE(dtm_kf) : 0,
-		  (dtm_on == 1 || dtm_on == 3) ? READ_ONCE(dtm_fl_q) : 0, READ_ONCE(dtm_floor));
+	target = clamp(target, 100u, 10000u);
+	dtm_gains_n(g, dtm_x, dtm_pqx, lw_q, target, dtm_norm(target), READ_ONCE(dtm_knee), READ_ONCE(dtm_shadow),
+		    READ_ONCE(dtm_auto_knee) ? READ_ONCE(dtm_kf) : 0,
+		    (dtm_on == 1 || dtm_on == 3) ? READ_ONCE(dtm_fl_q) : 0, READ_ONCE(dtm_floor));
 }
 
 static u32 dtm_nits(u32 q)
@@ -1329,13 +1343,43 @@ static void dtm5_setup(int n)
 	dtm5_setups++;
 }
 
+/*
+ * The PQ table's full scale (nits) in mode 5: HDR10 output the target (our curve's top is the screen's peak); SDR output
+ * the Dolby core's SDR target (its white) times the curve's full scale over the target (dtm_norm), at most 10000
+ */
+static u32 dtm5_scale(void)
+{
+	u32 t = clamp(READ_ONCE(dtm_target), 100u, 10000u);
+
+	if (!READ_ONCE(dtm5_sdr))
+		return t;
+	return min(clamp(READ_ONCE(dtm_dv_src), 100u, 10000u) * dtm_norm(t) / t, 10000u);
+}
+
+/* the output's kind or the Dolby core's target changed: the PQ table, the curve (L1's too) and the stage again */
+static void dtm5_retarget_fn(struct work_struct *w)
+{
+	mutex_lock(&dtm_lock);
+	if (dtm_on == 5) {
+		dtm_oetf_make(dtm5_scale());
+		dtm_curve(dtm5_gain, dtm_pq_from_lin(dtm_lin_from_nits(clamp(READ_ONCE(dtm_dv_src), 100u, 10000u))),
+			  READ_ONCE(dtm_target));
+		atomic_inc(&dtm_par_gen);
+		WRITE_ONCE(dtm5_force, 1);
+		pr_info(DRV_NAME ": dtm 5: %s output, the Dolby core's target %u nits, PQ table to %u nits\n",
+			READ_ONCE(dtm5_sdr) ? "SDR" : "HDR10", dtm_dv_src, dtm5_scale());
+	}
+	mutex_unlock(&dtm_lock);
+}
+static DECLARE_WORK(dtm5_retarget_work, dtm5_retarget_fn);
+
 /* vsync, after amvecm's step: the stage kept ours, the gains of the frame going up */
 static int dtm5_vs_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	static int nslice_set;
 	phys_addr_t key = READ_ONCE(dtm_shown);
 	unsigned long flags;
-	int s, n, use = -1;
+	int s, n, om, use = -1;
 
 	if (READ_ONCE(dtm5_restore)) {
 		struct vinfo_s *vi = get_current_vinfo();
@@ -1353,7 +1397,16 @@ static int dtm5_vs_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	}
 	if (READ_ONCE(dtm_on) != 5 || !dtm_hdr_func)
 		return 0;
-	if (!dtm_amdv_on || !dtm_amdv_on() || !dtm_amdv_mode || dtm_amdv_mode() != 2) {	/* AMDV_OUTPUT_MODE_HDR10 */
+	/* AMDV_OUTPUT_MODE_HDR10 2, SDR10 3, SDR8 4 */
+	om = (dtm_amdv_on && dtm_amdv_on() && dtm_amdv_mode) ? dtm_amdv_mode() : -1;
+	if (om < 2 || om > 4) {
+		dtm5_idle++;
+		return 0;
+	}
+	/* (the output's kind changed: the PQ table's scale and the curve follow, dtm5_retarget) */
+	if ((om != 2) != READ_ONCE(dtm5_sdr)) {
+		WRITE_ONCE(dtm5_sdr, om != 2);
+		schedule_work(&dtm5_retarget_work);
 		dtm5_idle++;
 		return 0;
 	}
@@ -1421,6 +1474,7 @@ static int dtm5_on(void)
 	dtm_slice_mode = (void *)kallsyms_lookup_name("get_s5_slice_mode");
 	if (!dtm_hdr_func || !dtm_amdv_on || !dtm_amdv_mode)
 		return -ENOENT;
+	dtm5_sdr = 0;
 	dtm_oetf_make(t);
 	/* until the first measurement: the curve from the Dolby target to ours */
 	dtm_curve(dtm5_gain, dtm_pq_from_lin(dtm_lin_from_nits(clamp(READ_ONCE(dtm_dv_src), 100u, 10000u))), t);
@@ -1467,6 +1521,7 @@ static void dtm5_off(void)
 	for (i = 0; i < 10 && READ_ONCE(dtm5_restore) != 2; i++)
 		msleep(20);
 	unregister_kretprobe(&dtm5_vs_rp);
+	/* (dtm5_retarget_work not waited for: dtm_lock is held, the work takes it - and finds mode 5 off) */
 	if (dtm_l1_kp_on) {
 		unregister_kprobe(&dtm_l1_kp);
 		dtm_l1_kp_on = false;
@@ -1772,7 +1827,7 @@ static int dtm_param(const char *name, int v)
 		WRITE_ONCE(dtm_target, v);
 		if (dtm_on == 3 || dtm_on == 5) {
 			/* (the PQ OETF's full scale and the HDR10 packet follow the target) */
-			dtm_oetf_make(v);
+			dtm_oetf_make(dtm_on == 5 ? dtm5_scale() : v);
 			dtm_md_make(v);
 			if (dtm_on == 3)
 				WRITE_ONCE(dtm_stage_pending, 1);
@@ -1799,6 +1854,16 @@ static int dtm_param(const char *name, int v)
 			return -EINVAL;
 		WRITE_ONCE(dtm_l1_use, v);
 		WRITE_ONCE(dtm5_force, 1);
+	} else if (!strcmp(name, "dvsrc")) {
+		/*
+		 * mode 5: the Dolby core's own target (nits) for the output, as the player set it (amdv_target_max) - the scene
+		 * peak's ceiling, and with SDR output the white the PQ table aims at
+		 */
+		if (v < 100 || v > 10000)
+			return -EINVAL;
+		WRITE_ONCE(dtm_dv_src, v);
+		if (dtm_on == 5)
+			schedule_work(&dtm5_retarget_work);
 	} else if (!strcmp(name, "speed")) {
 		if (v < 25 || v > 400)
 			return -EINVAL;
@@ -1884,6 +1949,7 @@ static void dtm_exit(void)
 	/* (the works must not outlive the module: SDR's packet once more now if one was still due) */
 	cancel_delayed_work_sync(&dtm_pkt_work);
 	cancel_delayed_work_sync(&dtm_osd_work);
+	cancel_work_sync(&dtm5_retarget_work);
 	mutex_lock(&dtm_lock);
 	if (!dtm_osd_done()) {
 		msleep(100);

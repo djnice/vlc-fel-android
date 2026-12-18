@@ -88,8 +88,8 @@ static inline u64 dtm_lin_from_nits(u32 nits)
  * the peak, a harder roll-off instead of a clip). fl_q (PQ Q16, 0: none): a raised black floor (a film mastered with
  * its black above 0) taken off by fl_pct %: below it fully, fading out (squared) up to 3x its PQ.
  */
-static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u32 p_nits, int knee, int shadow,
-			    u32 ksf, u32 fl_q, u32 fl_pct)
+static inline u32 dtm_gains_n(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u32 p_nits, u32 n_nits, int knee,
+			      int shadow, u32 ksf, u32 fl_q, u32 fl_pct)
 {
 	u32 p_q = dtm_pq_from_lin(dtm_lin_from_nits(p_nits));
 	s64 maxlum, ks, e1, e2, t, t2, t3, h00, h10, h01, m0;
@@ -128,7 +128,7 @@ static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u
 		m0 = 0;
 	for (i = 0; i < DTM_OE_X; i++) {
 		if (!x[i]) {
-			g = (u64)10000 * DTM_GAIN_ONE / p_nits;
+			g = (u64)10000 * DTM_GAIN_ONE / n_nits;
 			goto put;
 		}
 		e1 = ((s64)pqx[i] << 16) / lw_q;
@@ -154,8 +154,8 @@ static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u
 
 			lout = lout > cut ? lout - cut : 0;
 		}
-		/* y in SDR full scale: Lout / P */
-		y = lout * 10000 / p_nits;
+		/* y in SDR full scale: Lout / N (N = P but for dtm_gains_n's callers) */
+		y = lout * 10000 / n_nits;
 		if (shadow && pqx[i] < DTM_SHADOW_PQ) {
 			s64 w = ((s64)(DTM_SHADOW_PQ - pqx[i]) << 16) / DTM_SHADOW_PQ;
 
@@ -174,6 +174,17 @@ put:
 		gain[i] = (u32)g;
 	}
 	return (u32)ks;
+}
+
+/*
+ * The output's full scale N apart from the target P (dtm_gains_n): y = Lout / N, the curve still to P. A gain of more
+ * than 4095 / 64 (a target under ~157 nits: SDR white) is out of the stage's range - the Dolby Vision hybrid's SDR output
+ * takes the curve on a larger full scale and its PQ table makes up for it (dvfel_dtm.c)
+ */
+static inline u32 dtm_gains(u32 *gain, const u64 *x, const u32 *pqx, u32 lw_q, u32 p_nits, int knee, int shadow,
+			    u32 ksf, u32 fl_q, u32 fl_pct)
+{
+	return dtm_gains_n(gain, x, pqx, lw_q, p_nits, p_nits, knee, shadow, ksf, fl_q, fl_pct);
 }
 
 #endif
