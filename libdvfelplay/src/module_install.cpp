@@ -144,6 +144,31 @@ chmod 666 /dev/dvfel || exit 7
 echo "dvfel $(cat /sys/module/dvfel/version 2>/dev/null) ready"
 )SH";
 
+// run as root on a firmware whose plugin s928x_dvfel loads an older module at
+// every boot: $1 = the bundled module, loaded in its place until the next boot
+// (nothing installed: the plugin removes boot scripts and loads its own again)
+constexpr const char* FW_UPDATE_SCRIPT = R"SH(#!/system/bin/sh
+KO="$1"
+FW=/system/dunehd/firmware_ext/plugins/s928x_dvfel/dvfel.ko
+echo "firmware module $(cat /sys/module/dvfel/version 2>/dev/null), bundled $(strings "$KO" 2>/dev/null | sed -n 's/^version=//p' | head -1)"
+if [ -d /sys/module/dvfel ]; then
+  rmmod dvfel || { echo "the loaded module is in use, try again after a reboot"; exit 4; }
+fi
+if ! insmod "$KO"; then
+  echo "insmod failed:"
+  dmesg | grep -i dvfel | tail -3
+  insmod "$FW" 2>/dev/null && echo "the firmware's module is loaded again"
+  i=0
+  while [ ! -e /dev/dvfel ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  chmod 666 /dev/dvfel
+  exit 5
+fi
+i=0
+while [ ! -e /dev/dvfel ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+chmod 666 /dev/dvfel || exit 7
+echo "dvfel $(cat /sys/module/dvfel/version 2>/dev/null) ready until the next boot"
+)SH";
+
 void Log(int prio, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 void Log(int prio, const char* fmt, ...)
 {
@@ -189,9 +214,12 @@ std::string ReadLine(const std::string& path)
 /*
  * The Dune HD firmware brings the module itself (r25 on) as the plugin
  * s928x_dvfel: at every boot it removes our boot script and loads its own
- * module, unloading any other version. A module installed here would be
- * replaced at the next boot (and installed again, with the root question,
- * at every start): the firmware's module is used as it is.
+ * module, unloading any other version. Its module is used as it is while it is
+ * at least as new as the bundled one. An older one (it lacks what the player's
+ * newer features need) is replaced by the bundled one until the next boot,
+ * after the user allowed it once (root access is switched on for a moment at
+ * the first start after each boot); declined, or on a failure, the firmware's
+ * module is used.
  */
 constexpr const char* FW_PLUGIN = "/system/dunehd/firmware_ext/plugins/s928x_dvfel/dune_plugin.xml";
 
@@ -220,7 +248,13 @@ bool Ready()
     return false;
   // versions are dates (YYYY.MM.DD[.n]): compare as strings; the library
   // checks its own minimum (dvfp_available)
-  return FirmwareModule() || !DuneFirmware() || loaded >= std::string(BundledVersion());
+  return !DuneFirmware() || loaded >= std::string(BundledVersion());
+}
+
+// a module is loaded and usable, whatever its version (the firmware's older one)
+bool Usable()
+{
+  return !ReadLine("/sys/module/dvfel/version").empty() && access(DVFEL_DEV, R_OK | W_OK) == 0;
 }
 
 // the app's private directory: /data/data/<package>/files
@@ -236,6 +270,37 @@ std::string AppDir()
   const std::string dir = "/data/data/" + pkg + "/files";
   mkdir(dir.c_str(), 0700);
   return access(dir.c_str(), W_OK) == 0 ? dir : "";
+}
+
+/*
+ * The question on a firmware whose plugin loads an older module: what the bundled one adds to the loaded one (the
+ * module versions that brought each), and what allowing it means
+ */
+std::string FwUpdateQuestion(const std::string& loaded, const char* bundled)
+{
+  static const struct
+  {
+    const char* since;
+    const char* what;
+  } features[] = {
+      {"2026.12.13.1", "dynamic tone mapping of HDR10 films, measured scene by scene, to SDR"},
+      {"2026.12.13.3", "the same tone mapping with an HDR10 output, for an HDR TV or projector"},
+      {"2026.12.13.6", "HDR10+ films tone mapped the same way"},
+      {"2026.12.14.2", "subtitles in the scene's colour and brightness"},
+      {"2026.12.14.4", "the black bars followed live, for the picture size and scope screens"},
+      {"2026.12.14.5", "an automatic black level"},
+      {"2026.12.18.2", "Dolby Vision films tone mapped to SDR or HDR10, keeping their FEL and RPU"},
+  };
+  std::string list;
+  for (const auto& f : features)
+    if (loaded < f.since)
+      list += std::string("\n• ") + f.what;
+  return "This player's firmware loads the Dolby Vision kernel module " + loaded + ". The one bundled with this app (" +
+         bundled + ") adds what the app's video processor needs:" +
+         (list.empty() ? std::string("\n• its fixes since then") : list) +
+         "\n\nIt can be loaded in place of the firmware's at the first start after each restart of the player: root "
+         "access is switched on for a moment and off again, without asking again. Without it Dolby Vision FEL plays "
+         "as before, the video processor is off. Allow it?";
 }
 
 void SetMsg(char* msg, size_t size, const char* text)
@@ -259,20 +324,25 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
   {
     if (FirmwareModule() && !fw_logged)
     {
-      const std::string loaded = ReadLine("/sys/module/dvfel/version");
-      Log(ANDROID_LOG_INFO, "kernel module %s of the firmware (plugin s928x_dvfel)%s",
-          loaded.c_str(), loaded < std::string(BundledVersion()) ? ", older than the bundled one" : "");
+      Log(ANDROID_LOG_INFO, "kernel module %s loaded (firmware with the plugin s928x_dvfel)",
+          ReadLine("/sys/module/dvfel/version").c_str());
       fw_logged = true;
     }
     return DVFP_MODULE_READY;
   }
-  if (FirmwareModule())
+  const bool fwUpdate = FirmwareModule();
+  // (r25: an answer is for this bundled module over this firmware module)
+  const std::string answerKey = std::string(BundledVersion()) + (fwUpdate ? " over " + ReadLine("/sys/module/dvfel/version") : std::string());
+  if (fwUpdate && !Usable())
   {
     Log(ANDROID_LOG_WARN, "the firmware's plugin s928x_dvfel provides the kernel module, "
                           "but none is usable: not installed here");
     SetMsg(msg, msg_size, "the kernel module of the firmware (plugin S928X DV FEL) is not loaded");
     return DVFP_MODULE_FAILED;
   }
+  // (the firmware's older module: kept when ours cannot take its place)
+  if (fwUpdate && result <= 0)
+    return DVFP_MODULE_READY;
   if (!DuneFirmware())
   {
     if (!fw_logged)
@@ -306,14 +376,27 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
     return result = DVFP_MODULE_FAILED;
   }
   const std::string ko = d + "/dvfel.ko", script = d + "/dvfel_install.sh",
-                    declined = d + "/dvfel_root_declined";
+                    // (r25: its own answer, with the firmware module it was given for)
+                    declined = d + (fwUpdate ? "/dvfel_fw_update_declined" : "/dvfel_root_declined"),
+                    // (r25: the answer to the question at every boot, kept)
+                    allowed = d + "/dvfel_fw_update_allowed";
+  // the firmware's older module: used, whatever goes wrong here
+  auto keepFw = [&](int r, const char* why) {
+    result = r;
+    Log(ANDROID_LOG_INFO, "the firmware's kernel module %s is used: %s",
+        ReadLine("/sys/module/dvfel/version").c_str(), why);
+    SetMsg(msg, msg_size, why);
+    return DVFP_MODULE_READY;
+  };
   {
     std::ofstream f(ko, std::ios::binary | std::ios::trunc);
     f.write(reinterpret_cast<const char*>(koData), static_cast<std::streamsize>(koSize));
     std::ofstream s(script, std::ios::trunc);
-    s << INSTALL_SCRIPT;
+    s << (fwUpdate ? FW_UPDATE_SCRIPT : INSTALL_SCRIPT);
     if (!f || !s)
     {
+      if (fwUpdate)
+        return keepFw(DVFP_MODULE_FAILED, "cannot write the files for the newer module");
       SetMsg(msg, msg_size, "cannot write the installation files");
       return result = DVFP_MODULE_FAILED;
     }
@@ -321,6 +404,8 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
   if (access("/system/bin/su", X_OK) != 0 && access("/system/xbin/su", X_OK) != 0)
   {
     Log(ANDROID_LOG_WARN, "no su: the kernel module cannot be installed");
+    if (fwUpdate)
+      return keepFw(DVFP_MODULE_NO_ROOT, "no su on this player");
     SetMsg(msg, msg_size, "the kernel module cannot be installed: no su on this player");
     return result = DVFP_MODULE_NO_ROOT;
   }
@@ -332,25 +417,34 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
   bool switched = false;
   if (!SuWorks())
   {
-    if (ReadLine(declined) == version)
+    if (ReadLine(declined) == answerKey)
     {
       Log(ANDROID_LOG_INFO, "root access off, the module installation was declined earlier");
+      if (fwUpdate)
+        return keepFw(DVFP_MODULE_DECLINED, "the newer kernel module was declined");
       SetMsg(msg, msg_size, "installation declined");
       return result = DVFP_MODULE_DECLINED;
     }
-    const bool yes =
-        ask && ask(opaque, "Dolby Vision FEL",
-                   "To play Dolby Vision FEL with its enhancement layer, a kernel module is "
+    // (r25: asked once, the answer kept for every later boot)
+    const std::string question =
+        fwUpdate ? FwUpdateQuestion(ReadLine("/sys/module/dvfel/version"), version)
+                 : "To play Dolby Vision FEL with its enhancement layer, a kernel module is "
                    "installed once. This needs root access, which is switched off on this "
                    "player.\n\nSwitch root access on for the installation? It is switched off "
-                   "again afterwards.") > 0;
+                   "again afterwards.";
+    const bool yes = (fwUpdate && ReadLine(allowed) == answerKey) ||
+                     (ask && ask(opaque, "Dolby Vision FEL", question.c_str()) > 0);
     if (!yes)
     {
-      std::ofstream(declined, std::ios::trunc) << version << '\n';
+      std::ofstream(declined, std::ios::trunc) << answerKey << '\n';
       Log(ANDROID_LOG_INFO, "root access off, the module installation declined");
+      if (fwUpdate)
+        return keepFw(DVFP_MODULE_DECLINED, "the newer kernel module was declined");
       SetMsg(msg, msg_size, "not installed: FEL plays without the enhancement layer");
       return result = DVFP_MODULE_DECLINED;
     }
+    if (fwUpdate)
+      std::ofstream(allowed, std::ios::trunc) << answerKey << '\n';
     Run(std::string("getprop ") + ROOT_PROP, nullptr, &previous);
     Run(std::string("setprop ") + ROOT_PROP + " 1", "root access");
     switched = true;
@@ -365,6 +459,8 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
     if (!ok)
     {
       Run(std::string("setprop ") + ROOT_PROP + " '" + previous + "'", "root access");
+      if (fwUpdate)
+        return keepFw(DVFP_MODULE_NO_ROOT, "root access could not be switched on");
       SetMsg(msg, msg_size, "root access could not be switched on");
       return result = DVFP_MODULE_NO_ROOT;
     }
@@ -376,16 +472,21 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
     Run(std::string("setprop ") + ROOT_PROP + " '" + previous + "'", "root access");
     Log(ANDROID_LOG_INFO, "root access restored to '%s'", previous.c_str());
   }
-  unlink(ko.c_str());
+  // (r25: the module and its script kept - the app loads it again at its start after a reboot, when allowed)
+  if (!fwUpdate)
+    unlink(ko.c_str());
   if (!Ready())
   {
     Log(ANDROID_LOG_WARN, "kernel module installation failed (status %d)", rc);
+    if (fwUpdate && Usable())
+      return keepFw(DVFP_MODULE_FAILED, "the newer kernel module could not be loaded");
     SetMsg(msg, msg_size, "kernel module not installed (see the log, tag dvfelplay)");
     return result = DVFP_MODULE_FAILED;
   }
   unlink(declined.c_str());
-  Log(ANDROID_LOG_INFO, "kernel module %s installed", version);
-  SetMsg(msg, msg_size, "kernel module installed");
+  Log(ANDROID_LOG_INFO, fwUpdate ? "kernel module %s loaded in the firmware's place until the next boot"
+                                 : "kernel module %s installed", version);
+  SetMsg(msg, msg_size, fwUpdate ? "newer kernel module loaded" : "kernel module installed");
   return result = DVFP_MODULE_INSTALLED;
 }
 
