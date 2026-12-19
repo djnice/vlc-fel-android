@@ -191,6 +191,18 @@ DVFP_EXPORT void dvfp_drop(dvfp* h);
  */
 DVFP_EXPORT void dvfp_flush(dvfp* h);
 
+/*
+ * 1 if a flush needs a new decoder: the player then stops the decoder, calls
+ * dvfp_flush() and configures and starts the decoder again, instead of a
+ * decoder flush (also when it restarts the decoder for another reason:
+ * dvfp_flush() between the stop and the start). The Zidoo firmwares' kernel
+ * module (Z9X 8K) ends the FEL session when its decoder is flushed and binds
+ * a new one only to a decoder that starts; dvfp_flush() arms that session.
+ * A decoder that is only flushed shows nothing more there. Optional symbol;
+ * 0 elsewhere.
+ */
+DVFP_EXPORT int dvfp_restart_on_flush(const dvfp* h);
+
 struct dvfp_stats
 {
   uint64_t composed;      /* frames composed with their EL */

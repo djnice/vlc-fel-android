@@ -1,0 +1,98 @@
+From 884ca6072c6acb711ea6d19ff6b9762f10cbd072 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Thu, 10 Dec 2026 12:52:58 +0000
+Subject: [PATCH] mediacodec: Dolby Vision FEL, a flush restarts the decoder
+ where libdvfelplay asks for it
+
+The Zidoo firmwares' FEL kernel module (aml_dvfel, Z9X 8K) binds its
+session to the Dolby Vision decoder that starts after the session was
+armed, and ends the session when that decoder is flushed: the decoder's
+later pictures are refused, a decoder only flushed shows nothing more.
+libdvfelplay (2026.12.10.1 on) says so with dvfp_restart_on_flush().
+
+A flush then restarts the decoder with the next block (DecodeBlock's
+restart, as --mediacodec-flush-restart does for H.264), and dvfp_flush()
+is called between the decoder's stop and its start: libdvfelplay arms
+the next session there. A restart for another reason (the Dolby Vision
+decoder taking over after the first access unit) does the same.
+
+Message-Id: <20261210-mediacodec-dovi-restart-on-flush@djnice>
+---
+ modules/codec/omxil/mediacodec.c | 32 +++++++++++++++++++++++++++++++-
+ 1 file changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/modules/codec/omxil/mediacodec.c b/modules/codec/omxil/mediacodec.c
+index 2a3a857b4a..608cd0a23b 100644
+--- a/modules/codec/omxil/mediacodec.c
++++ b/modules/codec/omxil/mediacodec.c
+@@ -105,6 +105,7 @@ static struct
+     int64_t (*present_lead_ns)(const dvfp *); /* optional */
+     void (*set_demo)(dvfp *, int); /* optional */
+     int (*probe_hdr10plus)(const uint8_t *, size_t); /* optional (DVFP_MODE_HDR10PLUS) */
++    int (*restart_on_flush)(const dvfp *); /* optional */
+     int (*module_install)(const char *, int (*)(void *, const char *, const char *),
+                           void *, char *, size_t); /* optional */
+ } dvfp_api;
+@@ -190,6 +191,7 @@ static void DoviLoadOnce(void)
+         DVFP_SYM(set_demo);
+         DVFP_SYM(module_install);
+         DVFP_SYM(probe_hdr10plus);
++        DVFP_SYM(restart_on_flush);
+         dvfp_api.loaded = true;
+     }
+ #undef DVFP_SYM
+@@ -2046,6 +2048,21 @@ static int Audio_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
+     }
+ }
+ 
++/*
++ * Dolby Vision FEL composed by a kernel module that binds its session to the
++ * decoder starting after it was armed and ends it when that decoder is flushed
++ * (the Zidoo firmwares' module, Z9X 8K): libdvfelplay says so
++ * (dvfp_restart_on_flush). A flush then restarts the decoder (DecodeBlock's
++ * restart), and libdvfelplay arms the next session between the decoder's stop
++ * and its start (dvfp_flush); a decoder only flushed would show nothing more.
++ */
++static bool DoviRestartOnFlush(decoder_t *p_dec)
++{
++    decoder_sys_t *p_sys = p_dec->p_sys;
++    return p_dec->fmt_in.i_cat == VIDEO_ES && p_sys->video.p_dvfp
++        && dvfp_api.restart_on_flush && dvfp_api.restart_on_flush(p_sys->video.p_dvfp);
++}
++
+ static void DecodeFlushLocked(decoder_t *p_dec)
+ {
+     decoder_sys_t *p_sys = p_dec->p_sys;
+@@ -2069,7 +2086,14 @@ static void DecodeFlushLocked(decoder_t *p_dec)
+         AbortDecoderLocked(p_dec);
+         return;
+     }
+-    if (p_dec->fmt_in.i_cat == VIDEO_ES && p_sys->video.p_dvfp)
++    if (DoviRestartOnFlush(p_dec))
++    {
++        /* the decoder restarts with the next block, dvfp_flush() between
++         * its stop and start (see DoviRestartOnFlush) */
++        if (b_had_input)
++            p_sys->i_decode_flags |= DECODE_FLAG_RESTART;
++    }
++    else if (p_dec->fmt_in.i_cat == VIDEO_ES && p_sys->video.p_dvfp)
+         dvfp_api.flush(p_sys->video.p_dvfp);
+     if (p_dec->fmt_in.i_cat == VIDEO_ES && p_sys->video.p_mvc)
+         mvc_api.flush(p_sys->video.p_mvc);
+@@ -2452,7 +2476,13 @@ static int DecodeBlock(decoder_t *p_dec, block_t *p_in_block)
+ 
+         if (b_restart)
+         {
++            /* restarting now (the flush above asked for it again where
++             * DoviRestartOnFlush) */
++            p_sys->i_decode_flags &= ~DECODE_FLAG_RESTART;
+             StopMediaCodec(p_dec);
++            /* a new FEL session for the decoder that starts now */
++            if (DoviRestartOnFlush(p_dec))
++                dvfp_api.flush(p_sys->video.p_dvfp);
+             /* 3D MVC in hardware: no MediaCodec from now on */
+             if (p_sys->video.b_mvc_hw_want && !p_sys->video.b_mvc_hw)
+                 MvcHwSwitch(p_dec, true);
+-- 
+2.47.3
+

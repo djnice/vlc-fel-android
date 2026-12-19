@@ -41,6 +41,7 @@
 
 #include "dvfel_sc2_uapi.h"
 #include "dvfel_uapi.h"
+#include "dvfel_zidoo_uapi.h"
 #include "felgpu.h"
 #include "hdr10plus.h"
 
@@ -71,7 +72,10 @@
 #include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <android/looper.h>
+#include <arpa/inet.h>
 #include <dlfcn.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <fcntl.h>
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
@@ -92,7 +96,7 @@
 #define DRM_FORMAT_ABGR2101010 0x30334241 /* 'AB30' */
 #endif
 
-#define DVFP_VERSION "2026.12.18.1"
+#define DVFP_VERSION "2026.12.19.1"
 
 namespace
 {
@@ -169,6 +173,44 @@ std::mutex g_logLock;
 dvfp_log_fn g_logFn = nullptr;
 void* g_logOpaque = nullptr;
 
+// debug.dvfp.udplog ip:port: every log line also as a UDP datagram there (a
+// box without adb: the player's logcat is its own), read when the process loads
+struct UdpLog
+{
+  int fd{-1};
+  sockaddr_in to{};
+  UdpLog()
+  {
+    char v[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.dvfp.udplog", v) <= 0)
+      return;
+    char* colon = strchr(v, ':');
+    if (!colon)
+      return;
+    *colon = 0;
+    to.sin_family = AF_INET;
+    to.sin_port = htons(static_cast<uint16_t>(atoi(colon + 1)));
+    if (inet_pton(AF_INET, v, &to.sin_addr) == 1)
+      fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  }
+  void Send(int level, const char* msg) const
+  {
+    if (fd < 0)
+      return;
+    char line[600];
+    static const char tag[] = "DIWE";
+    const int n = snprintf(line, sizeof(line), "%.3f dvfelplay %c: %s\n", NowSec(), tag[std::clamp(level, 0, 3)], msg);
+    sendto(fd, line, std::min<size_t>(n > 0 ? n : 0, sizeof(line) - 1), 0, reinterpret_cast<const sockaddr*>(&to),
+           sizeof(to));
+  }
+  static double NowSec()
+  {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+  }
+};
+
 __attribute__((format(printf, 2, 3))) void Log(int level, const char* fmt, ...)
 {
   char msg[512];
@@ -176,6 +218,8 @@ __attribute__((format(printf, 2, 3))) void Log(int level, const char* fmt, ...)
   va_start(ap, fmt);
   vsnprintf(msg, sizeof(msg), fmt, ap);
   va_end(ap);
+  static const UdpLog udp;
+  udp.Send(level, msg);
   std::lock_guard<std::mutex> lock(g_logLock);
   if (g_logFn)
   {
@@ -273,6 +317,141 @@ bool IsSc2()
   }();
   return sc2;
 }
+
+// The Zidoo branch (DVFP_ZIDOO, CMake option, default on): left out of the
+// builds for a single firmware that never has it (the Dune HD plugin)
+#if DVFP_ZIDOO
+static_assert(sizeof(dvfel_zidoo_caps) == 48, "QUERY_CAPS size");
+static_assert(sizeof(dvfel_zidoo_el) == 32, "EL_CONTROL size");
+static_assert(DVFEL_ZIOC_QUERY_CAPS == 0x80304605u && DVFEL_ZIOC_ARM_V4L2 == 0xc0084608u &&
+                  DVFEL_ZIOC_DISARM == 0x40084607u && DVFEL_ZIOC_BEGIN == 0x40084609u &&
+                  DVFEL_ZIOC_EL_CONTROL == 0x4020460au,
+              "Zidoo aml_dvfel ioctl codes");
+
+// the capabilities of the Zidoo firmware's aml_dvfel module; false if this is
+// not one (our own dvfel module has no QUERY_CAPS: its 5 is WAIT_JOB2)
+bool ZidooCaps(int dev, dvfel_zidoo_caps& caps)
+{
+  caps = {};
+  return ioctl(dev, DVFEL_ZIOC_QUERY_CAPS, &caps) == 0 && caps.version == 1;
+}
+
+// a Zidoo firmware (Z9X 8K): its own aml_dvfel module with the V4L2 transport
+// and hardware EL decoding; FEL composition without root, through the Dolby
+// Vision MediaCodec decoder (see dvfel_zidoo_uapi.h)
+bool IsZidoo()
+{
+  static const bool zidoo = [] {
+    char v[PROP_VALUE_MAX] = {};
+    if (__system_property_get("ro.board.platform", v) <= 0 || strcmp(v, "s5") ||
+        access("/sys/module/aml_dvfel", F_OK) != 0)
+      return false;
+    const int dev = open(DVFEL_DEV, O_RDWR | O_CLOEXEC);
+    if (dev < 0)
+      return false;
+    dvfel_zidoo_caps caps;
+    const bool ok = ZidooCaps(dev, caps);
+    close(dev);
+    if (!ok)
+      return false;
+    const uint32_t need = DVFEL_ZCAP_BASE | DVFEL_ZCAP_V4L2 | DVFEL_ZCAP_HW_EL;
+    const bool usable = (caps.features & need) == need;
+    LOGI("Zidoo aml_dvfel: features %#x, up to %ux%u, %u buffer sets%s", caps.features, caps.max_width,
+         caps.max_height, caps.max_bufs, usable ? "" : ": no V4L2 transport or hardware EL, not used");
+    return usable;
+  }();
+  return zidoo;
+}
+
+// The decoder's frames carry the MediaCodec presentation times (what the
+// session's jobs are matched by) only with vendor.media.mediahal.videodec.usepts=1.
+// Firmware v1.3.67 set it for good; v1.3.80 does not (it has
+// ro.vendor.zidoo.video.session_usepts for its own player), and FEL stopped at
+// the second frame. Set here for the FEL playback, the value before it back
+// at its end; where it cannot be set: the 8.1 conversion, as before.
+static constexpr const char* USEPTS_PROP = "vendor.media.mediahal.videodec.usepts";
+static std::mutex g_usePtsLock;
+static int g_usePtsUsers = 0;
+static bool g_usePtsSet = false;  // set to 1 here (not the firmware's)
+static std::string g_usePtsBefore; // its value before
+
+static std::string PropValue(const char* name)
+{
+  char v[PROP_VALUE_MAX] = {};
+  __system_property_get(name, v);
+  return v;
+}
+
+// the property set and read back (the property service answers asynchronously)
+static bool SetPropChecked(const char* name, const std::string& value)
+{
+  if (__system_property_set(name, value.c_str()) != 0)
+    return false;
+  for (int i = 0; i < 50; i++)
+  {
+    if (PropValue(name) == value)
+      return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return false;
+}
+
+// usepts is 1 or can be made so (tried, and put back)
+static bool ZidooUsePtsPossible()
+{
+  std::lock_guard<std::mutex> lock(g_usePtsLock);
+  const std::string now = PropValue(USEPTS_PROP);
+  if (now == "1" || g_usePtsSet)
+    return true;
+  if (!SetPropChecked(USEPTS_PROP, "1"))
+  {
+    LOGW("Zidoo FEL needs %s=1 (it is '%s', session_usepts '%s') and it cannot be set", USEPTS_PROP, now.c_str(),
+         PropValue("ro.vendor.zidoo.video.session_usepts").c_str());
+    return false;
+  }
+  SetPropChecked(USEPTS_PROP, now);
+  return true;
+}
+
+// for a FEL session: usepts 1 (set here if it was not)
+static bool ZidooUsePtsAcquire()
+{
+  std::lock_guard<std::mutex> lock(g_usePtsLock);
+  if (g_usePtsUsers++ > 0 || PropValue(USEPTS_PROP) == "1")
+    return true;
+  g_usePtsBefore = PropValue(USEPTS_PROP);
+  if (!SetPropChecked(USEPTS_PROP, "1"))
+  {
+    g_usePtsUsers--;
+    LOGW("%s cannot be set to 1: no FEL composition", USEPTS_PROP);
+    return false;
+  }
+  g_usePtsSet = true;
+  LOGI("%s set to 1 for the FEL playback (it was '%s')", USEPTS_PROP, g_usePtsBefore.c_str());
+  return true;
+}
+
+// the FEL session's end: the value before it back (when it was set here)
+static void ZidooUsePtsRelease()
+{
+  std::lock_guard<std::mutex> lock(g_usePtsLock);
+  if (g_usePtsUsers <= 0 || --g_usePtsUsers > 0 || !g_usePtsSet)
+    return;
+  g_usePtsSet = false;
+  if (SetPropChecked(USEPTS_PROP, g_usePtsBefore))
+    LOGI("%s back to '%s'", USEPTS_PROP, g_usePtsBefore.c_str());
+  else
+    LOGW("%s could not be set back to '%s'", USEPTS_PROP, g_usePtsBefore.c_str());
+}
+#else
+bool IsZidoo()
+{
+  return false;
+}
+static void ZidooUsePtsRelease()
+{
+}
+#endif
 
 int64_t NowNs()
 {
@@ -979,6 +1158,7 @@ struct dvfp
   void GetStats(dvfp_stats& s) const;
   int64_t LeadNs() const;
   void SetDemo(int on) { m_demo = on ? 1 : 0; }
+  bool RestartOnFlush() const { return m_started && m_zidoo; }
 
   int mode{DVFP_MODE_CONVERT};
 
@@ -1007,6 +1187,15 @@ private:
   void Sc2DoneThread();
   // SC2: deletes all images (after the session ended)
   void Sc2ReleaseAll();
+  // Zidoo (aml_dvfel): registers the buffers, arms the session for the next
+  // V4L2 decoder and composes its frames; the kernel decodes the EL and shows
+  // the composed frames
+  void ZidooGpuThread(std::promise<bool> ready);
+  // Zidoo: the EL access units to the kernel (EL_CONTROL) in decode order
+  void ZidooElThread();
+  // Zidoo: a new session for the next decoder start (a seek: the kernel ends
+  // the session when its decoder is flushed); false if it could not be armed
+  bool ZidooRearm();
   // takes the EL frame of pts out of m_elFrames; release with ReleaseElFrame
   bool WaitForFrame(int64_t pts, ElFrame& el);
   void ReleaseElFrame(ElFrame& el); // m_lock held
@@ -1034,6 +1223,22 @@ private:
   std::atomic<uint64_t> m_sc2Queued{0}, m_sc2QueueFailed{0}, m_sc2Done{0};
   std::atomic<int64_t> m_sc2LastOutNs{0};
   std::atomic<int> m_sc2MaxGapMs{0};
+  // Zidoo: the session (/dev/dvfel of the GPU thread, the owner file: the EL
+  // thread uses it too) and its generation
+  bool m_zidoo{false};
+  bool m_zUsePts{false}; // the usepts setting held for this session (ZidooUsePtsRelease at Stop)
+  std::atomic<int> m_zDev{-1};
+  std::atomic<uint32_t> m_zGen{0};
+  std::atomic<bool> m_zFatal{false};
+  std::mutex m_zSessLock;     // the session ioctls (DISARM, REG_BUFS, ARM)
+  dvfel_reg_bufs m_zReg{};    // the registered buffers, for a re-arm
+  uint32_t m_zArmFlags{0};
+  std::atomic<uint32_t> m_zSessions{0}; // sessions armed (the EL thread restarts at a new one)
+  std::atomic<uint32_t> m_zEpoch{0};    // flushes (m_lock): EL packets of an older one are dropped
+  std::map<int64_t, int64_t> m_zCommitNs; // pts -> when its access unit was committed (m_lock)
+  std::atomic<uint64_t> m_zRearms{0}, m_zRearmFailed{0};
+  std::atomic<uint64_t> m_zElAus{0}, m_zElNoEl{0}, m_zElErrors{0}, m_zResyncs{0};
+  std::atomic<uint64_t> m_zBeginErrors{0}, m_zDoneErrors{0}, m_zElMissing{0};
   std::atomic<bool> m_stop{false};
   std::atomic<int> m_leadUs{0}; // the kernel holds the frames back by this (DVFEL_IOC_SET_LEAD)
   std::atomic<int> m_demo{0};   // dvfp_set_demo (debug.dvfp.demo 1 turns it on too)
@@ -1364,6 +1569,13 @@ void dvfp::Commit(int64_t pts)
     while (m_metaByPts.size() > MAX_META)
       m_metaByPts.erase(m_metaByPts.begin());
   }
+  if (m_zidoo)
+  {
+    // when the access unit came (the cadence statistics: the input's lead)
+    m_zCommitNs[pts] = NowNs();
+    while (m_zCommitNs.size() > MAX_META)
+      m_zCommitNs.erase(m_zCommitNs.begin());
+  }
   if (!m_pendingEl.empty() && m_elQueue.size() < MAX_EL_QUEUE)
   {
     // the RPU closes the EL access unit as in a demuxed EL stream: without a
@@ -1397,6 +1609,29 @@ void dvfp::Flush()
   // (VLC restarts its decoder between the filter and the queueing)
   if (!m_started)
     return;
+#if DVFP_ZIDOO
+  if (m_zidoo)
+  {
+    // the kernel ended the session with the decoder's flush: a new one for
+    // the decoder the player starts next (it binds at its configuration).
+    // The EL access units before the flush never go to it (the epoch)
+    std::lock_guard<std::mutex> sess(m_zSessLock);
+    {
+      std::lock_guard<std::mutex> lock(m_lock);
+      m_zEpoch++;
+      m_elQueue.clear();
+      m_elQueue.push_back({0, {}, nullptr, true});
+      m_metaByPts.clear();
+      m_crcByPts.clear();
+      m_zCommitNs.clear();
+      m_noCrcLogged = 0;
+      m_elCond.notify_all();
+    }
+    if (!ZidooRearm())
+      LOGW("no new FEL session after the flush: the base layer only from here");
+    return;
+  }
+#endif
   if (m_sc2)
   {
     // the frames before the seek are not shown any more (or without EL)
@@ -1545,6 +1780,51 @@ bool dvfp::Start(int width, int height)
   // mode as dvfp_set_demo (default: off). Before the GPU thread: it read the
   // last playback's "1" first, the demo mode showed for a second, then went off
   unlink(AppFile("dvfp_demo").c_str());
+
+#if DVFP_ZIDOO
+  if (IsZidoo())
+  {
+    // the kernel decodes the EL and shows the frames: the GPU thread arms the
+    // session before this returns, so that the decoder the player starts next
+    // binds to it
+    if ((width & 31) || width > 3840 || height > 2160)
+    {
+      LOGE("%dx%d: the Zidoo kernel module needs a width of a multiple of 32 up to 3840x2160", width, height);
+      return false;
+    }
+    // (before the decoder starts: it reads the setting at its start)
+    if (!ZidooUsePtsAcquire())
+      return false;
+    m_zUsePts = true;
+    m_zidoo = true;
+    m_zGen = 0;
+    m_zFatal = false;
+    std::promise<bool> zready;
+    std::future<bool> zok = zready.get_future();
+    m_gpuThread = std::thread(&dvfp::ZidooGpuThread, this, std::move(zready));
+    if (!zok.get())
+    {
+      m_gpuThread.join();
+      m_zidoo = false;
+      m_zUsePts = false;
+      ZidooUsePtsRelease();
+      LOGE("Zidoo FEL session failed to start, no FEL composition");
+      return false;
+    }
+    m_elThread = std::thread(&dvfp::ZidooElThread, this);
+    m_started = true;
+    const int sfd = open(AppFile("dvfp_fel").c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (sfd >= 0)
+    {
+      const char state[] = "demo=0\n";
+      (void)!write(sfd, state, sizeof(state) - 1);
+      close(sfd);
+    }
+    LOGI("FEL composition started for %dx%d (Zidoo aml_dvfel, session %u)", width, height, m_zGen.load());
+    return true;
+  }
+#endif
+
   std::promise<bool> ready;
   std::future<bool> ok = ready.get_future();
   m_gpuThread = std::thread(&dvfp::GpuThread, this, std::move(ready));
@@ -1658,6 +1938,12 @@ void dvfp::Stop()
     m_gpuThread.join();
   if (m_sc2DoneThread.joinable())
     m_sc2DoneThread.join();
+  if (m_zUsePts)
+  {
+    // the firmware's value back (the decoders started after this one read it)
+    m_zUsePts = false;
+    ZidooUsePtsRelease();
+  }
   if (m_sc2)
   {
     // the queued pictures go back; the one on display stays with the kernel
@@ -1700,6 +1986,15 @@ void dvfp::Stop()
          (unsigned long long)m_mappedOnly.load(), (unsigned long long)m_elDecoded.load(),
          (unsigned long long)m_noCrc.load(), (unsigned long long)m_stale.load(),
          (unsigned long long)m_rpuRepeated, (unsigned long long)m_elGaps.load());
+    if (m_zidoo)
+      LOGI("Zidoo session: %llu EL access units to the kernel, %llu declared without EL, %llu EL resyncs, "
+           "%llu EL errors; %llu frames without their EL picture; %llu BEGIN and %llu JOB_DONE errors; "
+           "%llu new sessions after flushes (%llu failed)%s",
+           (unsigned long long)m_zElAus.load(), (unsigned long long)m_zElNoEl.load(),
+           (unsigned long long)m_zResyncs.load(), (unsigned long long)m_zElErrors.load(),
+           (unsigned long long)m_zElMissing.load(), (unsigned long long)m_zBeginErrors.load(),
+           (unsigned long long)m_zDoneErrors.load(), (unsigned long long)m_zRearms.load(),
+           (unsigned long long)m_zRearmFailed.load(), m_zFatal ? "; a frame came too late" : "");
   }
 
   std::lock_guard<std::mutex> lock(m_lock);
@@ -1719,6 +2014,7 @@ void dvfp::Stop()
     m_elPoolFd[i] = -1;
   }
   m_started = false;
+  m_zidoo = false;
 }
 
 void dvfp::ReleaseElFrame(ElFrame& el)
@@ -2413,6 +2709,797 @@ bool dvfp::WaitForFrame(int64_t pts, ElFrame& el)
 // ---------------------------------------------------------------------------
 // GPU thread
 
+// ---------------------------------------------------------------------------
+// Zidoo (aml_dvfel, V4L2 transport, hardware EL)
+#if DVFP_ZIDOO
+
+void dvfp::ZidooElThread()
+{
+  pthread_setname_np(pthread_self(), "dvfp-zel");
+  SetThreadNice("EL");
+  uint32_t auId = 0;
+  bool resync = false;   // after a flush: the EL decoder restarts at the next EL access unit
+  bool disabled = false; // the kernel gave up the EL (the base layer goes on with the mapping)
+  bool bound = false;    // the base layer decoder is bound to the session
+  int logged = 0, firstAus = 0;
+  // the NAL units the kernel's EL decoder refuses (see below): the RPU (NAL 62)
+  // the access units carry for our own EL decoder (firmware v1.3.67: EINVAL)
+  size_t stripMode = 1;
+  bool stripFixed = false; // the first access unit the kernel took fixed it
+  uint32_t epoch = 0; // of the packet being sent
+  auto call = [&](uint32_t op, int64_t value, const std::vector<uint8_t>* data, uint32_t id) -> int {
+    // never into the session of a later flush (ZidooRearm holds the lock)
+    std::unique_lock<std::mutex> sess(m_zSessLock);
+    if (m_zEpoch != epoch)
+      return -ECANCELED;
+    dvfel_zidoo_el el{};
+    el.gen = m_zGen;
+    el.op = op;
+    el.value = value;
+    if (data)
+    {
+      el.data = reinterpret_cast<uintptr_t>(data->data());
+      el.size = static_cast<uint32_t>(data->size());
+      el.au_id = id;
+    }
+    // EAGAIN: the kernel is disabling the EL or its pictures are in use; a
+    // full EL queue may answer so as well: retried for up to a second
+    for (int i = 0; i < 200 && !m_stop; i++)
+    {
+      if (ioctl(m_zDev, DVFEL_ZIOC_EL_CONTROL, &el) == 0)
+        return 0;
+      if (errno != EAGAIN && errno != EBUSY && errno != EINTR)
+        return -errno;
+      sess.unlock();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      sess.lock();
+      if (m_zEpoch != epoch)
+        return -ECANCELED;
+      el.gen = m_zGen;
+    }
+    return -EAGAIN;
+  };
+
+  while (!m_stop)
+  {
+    ElPacket p;
+    {
+      std::unique_lock<std::mutex> lock(m_lock);
+      m_elCond.wait(lock, [&] { return m_stop || !m_elQueue.empty(); });
+      if (m_stop)
+        break;
+      p = std::move(m_elQueue.front());
+      m_elQueue.pop_front();
+      epoch = m_zEpoch;
+    }
+    if (p.flush)
+    {
+      // a new session (ZidooRearm): a new EL decoder in the kernel, the ids
+      // from 1 again, after the new decoder bound
+      auId = 0;
+      bound = false;
+      resync = false;
+      disabled = false;
+      firstAus = 0;
+      continue;
+    }
+    if (disabled || m_zFatal || p.pts < 0)
+      continue;
+    if (resync)
+    {
+      // a seek: the EL decoder starts again at the first EL access unit (an
+      // IRAP, the base layer restarts at one); the frames before get none
+      if (p.gap)
+        continue;
+      const int r = call(DVFEL_ZEL_RESYNC, p.pts, nullptr, 0);
+      if (r == 0 || r == -EALREADY)
+      {
+        m_zResyncs++;
+        auId = 0;
+        resync = false;
+        LOGI("EL resynced at %lld us", (long long)p.pts);
+      }
+      else
+      {
+        // -ERANGE: a seek backwards (the kernel's EL floor only moves on);
+        // the base layer goes on with the mapping only
+        m_zElErrors++;
+        disabled = true;
+        LOGW("EL resync at %lld us failed: %s; the base layer without EL from here", (long long)p.pts,
+             strerror(-r));
+        continue;
+      }
+    }
+    if (p.gap)
+    {
+      // an access unit without EL: its frame waits for none
+      const int r = call(DVFEL_ZEL_NO_EL, p.pts, nullptr, 0);
+      if (r == 0)
+        m_zElNoEl++;
+      else if (r != -ECANCELED && logged++ < 10)
+        LOGW("EL_CONTROL no-EL at %lld us: %s", (long long)p.pts, strerror(-r));
+      continue;
+    }
+    if (p.data.empty() || p.data.size() > (4u << 20))
+      continue;
+    if (!bound)
+    {
+      // the kernel takes EL access units only once the base layer decoder is
+      // bound to the session (it starts after dvfp_open returned)
+      const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+      dvfel_zidoo_caps caps;
+      while (!m_stop && std::chrono::steady_clock::now() < until)
+      {
+        if (ZidooCaps(m_zDev, caps) && (caps.state & DVFEL_ZSTATE_BOUND))
+        {
+          bound = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      if (!bound)
+        LOGW("the decoder did not bind within 3 s (state %#x): EL access units sent anyway", caps.state);
+      bound = true;
+    }
+    if (firstAus < 3)
+    {
+      // what the first access units carry (NAL unit types)
+      std::string types;
+      ForEachNal(p.data.data(), p.data.size(), [&](const uint8_t* nal, size_t n) {
+        types += std::to_string(n >= 2 ? NalType(nal) : -1) + " ";
+      });
+      LOGI("EL access unit %u: %zu bytes, %lld us, NAL units %s", auId + 1, p.data.size(), (long long)p.pts,
+           types.c_str());
+      firstAus++;
+    }
+    // what the kernel's EL decoder takes: tried on the first refusals, from
+    // the access unit as it is to plain slices (bit 1: no NAL 48..63 such as
+    // the RPU, 2: no SEI, 4: no access unit delimiter)
+    auto strip = [](const std::vector<uint8_t>& in, int what) {
+      std::vector<uint8_t> out;
+      out.reserve(in.size());
+      ForEachNal(in.data(), in.size(), [&](const uint8_t* nal, size_t n) {
+        const int t = n >= 2 ? NalType(nal) : -1;
+        if (((what & 1) && t >= 48) || ((what & 2) && (t == 39 || t == 40)) || ((what & 4) && t == 35))
+          return;
+        out.insert(out.end(), START_CODE, START_CODE + 4);
+        out.insert(out.end(), nal, nal + n);
+      });
+      return out;
+    };
+    static const int variants[] = {0, 1, 3, 7};
+    int r = -EINVAL;
+    for (size_t v = stripMode; v < sizeof(variants) / sizeof(variants[0]); v++)
+    {
+      const std::vector<uint8_t> au = variants[v] ? strip(p.data, variants[v]) : std::vector<uint8_t>();
+      // an id is used only by an access unit the kernel took (they count up from 1)
+      r = call(DVFEL_ZEL_AU, p.pts, variants[v] ? &au : &p.data, auId + 1);
+      if (r != -EINVAL || stripFixed)
+      {
+        if (r == 0 && !stripFixed)
+        {
+          stripFixed = true;
+          stripMode = v;
+          LOGI("the kernel takes the EL access units with strip mode %d", variants[v]);
+        }
+        break;
+      }
+    }
+    if (r == 0)
+    {
+      auId++;
+      m_zElAus++;
+      m_elInputs++;
+      continue;
+    }
+    if (r == -ECANCELED)
+      continue; // from before a flush
+    m_zElErrors++;
+    if (r == -EPIPE)
+    {
+      disabled = true;
+      LOGW("the kernel disabled the EL at %lld us: the base layer with the mapping only from here",
+           (long long)p.pts);
+    }
+    else if (logged++ < 10)
+    {
+      LOGW("EL_CONTROL access unit %u (%zu bytes, %lld us): %s", auId + 1, p.data.size(), (long long)p.pts,
+           strerror(-r));
+    }
+  }
+}
+
+bool dvfp::ZidooRearm()
+{
+  // m_zSessLock held
+  const int dev = m_zDev;
+  if (dev < 0)
+    return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  const uint32_t old = m_zGen;
+  if (old)
+  {
+    // DISARM unregisters the buffers too (the kernel waits for the jobs in work)
+    dvfel_zidoo_session disarm{old, 0};
+    if (ioctl(dev, DVFEL_ZIOC_DISARM, &disarm) < 0)
+      ioctl(dev, DVFEL_IOC_UNREG_BUFS);
+  }
+  else
+  {
+    // registered at the start, not armed (a decoder was open then); or a
+    // re-arm that failed before: the buffers anew all the same
+    ioctl(dev, DVFEL_IOC_UNREG_BUFS);
+  }
+  m_zGen = 0;
+  dvfel_reg_bufs reg = m_zReg;
+  if (ioctl(dev, DVFEL_IOC_REG_BUFS, &reg) < 0)
+  {
+    m_zRearmFailed++;
+    LOGE("re-arm: REG_BUFS failed: %s", strerror(errno));
+    return false;
+  }
+  // EBUSY while the flushed decoder is still bound: the player stops it
+  // before (a decoder restart), or it is let go within a second
+  dvfel_zidoo_session arm{};
+  int r = -1, busy = 0;
+  for (int i = 0; i < 100; i++)
+  {
+    arm = {0, m_zArmFlags};
+    r = ioctl(dev, DVFEL_ZIOC_ARM_V4L2, &arm);
+    if (r == 0 || errno != EBUSY)
+      break;
+    busy++;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  if (r < 0 || !arm.gen)
+  {
+    const int e = errno;
+    m_zRearmFailed++;
+    dvfel_zidoo_caps caps;
+    ZidooCaps(dev, caps);
+    LOGE("re-arm: ARM_V4L2 failed: %s (decoder %d, state %#x)", r < 0 ? strerror(e) : "no generation",
+         caps.decoder, caps.state);
+    ioctl(dev, DVFEL_IOC_UNREG_BUFS);
+    return false;
+  }
+  m_zGen = arm.gen;
+  m_zSessions++;
+  m_zRearms++;
+  LOGI("session %u armed for the next decoder start (after %u) in %lld ms%s", arm.gen, old,
+       (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+           .count(),
+       busy ? ", waited for the old decoder" : "");
+  return true;
+}
+
+void dvfp::ZidooGpuThread(std::promise<bool> ready)
+{
+  pthread_setname_np(pthread_self(), "dvfp-gpu");
+  SetThreadNice("GPU");
+  bool announced = false;
+  auto fail = [&](const char* what) {
+    LOGE("%s", what);
+    if (!announced)
+      ready.set_value(false);
+    announced = true;
+  };
+  constexpr int N = DVFEL_ZIDOO_BUFS;
+  int dev = -1, ion = -1;
+  uint32_t gen = 0;
+  bool registered = false;
+  EGLDisplay dpy = EGL_NO_DISPLAY;
+  EGLContext ctx = EGL_NO_CONTEXT;
+  struct felgpu* fel = nullptr;
+  dvfel_reg_bufs reg{};
+  for (int i = 0; i < DVFEL_MAX_BUFS; i++)
+    reg.in_fd[i] = reg.out_fd[i] = reg.el_fd[i] = -1;
+  GLuint tin[N]{}, tout[N]{}, fout[N]{}, tel[N]{};
+  EGLImageKHR images[3 * N]{};
+  int nimg = 0;
+
+  auto createImage = PFNEGLCREATEIMAGEKHRPROC(eglGetProcAddress("eglCreateImageKHR"));
+  auto destroyImage = PFNEGLDESTROYIMAGEKHRPROC(eglGetProcAddress("eglDestroyImageKHR"));
+  auto targetTexture =
+      PFNGLEGLIMAGETARGETTEXTURE2DOESPROC(eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+  EGLint fourcc = DRM_FORMAT_ABGR8888;
+  bool quiet = false;
+  auto importTex = [&](int fd, int width, int height) -> GLuint {
+    const EGLint attr[] = {EGL_WIDTH, width, EGL_HEIGHT, height,
+                           EGL_LINUX_DRM_FOURCC_EXT, fourcc,
+                           EGL_DMA_BUF_PLANE0_FD_EXT, fd,
+                           EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+                           EGL_DMA_BUF_PLANE0_PITCH_EXT, width * 4,
+                           EGL_NONE};
+    EGLImageKHR img = createImage(dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attr);
+    if (img == EGL_NO_IMAGE_KHR)
+    {
+      const EGLint e = eglGetError();
+      if (!quiet)
+        LOGE("eglCreateImageKHR(fd %d, %dx%d) failed: %#x", fd, width, height, e);
+      return 0;
+    }
+    images[nimg++] = img;
+    GLuint tex;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    targetTexture(GL_TEXTURE_2D, img);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    const GLenum err = glGetError();
+    if (err == GL_NO_ERROR)
+      return tex;
+    if (!quiet)
+      LOGE("binding the EGL image of fd %d failed: %#x", fd, err);
+    glDeleteTextures(1, &tex);
+    return 0;
+  };
+  // out[i] as the texture and framebuffer the GPU writes
+  auto importTarget = [&](int i) -> bool {
+    tout[i] = reg.out_fd[i] >= 0 ? importTex(reg.out_fd[i], m_width, m_height) : 0;
+    if (!tout[i])
+      return false;
+    glGenFramebuffers(1, &fout[i]);
+    glBindFramebuffer(GL_FRAMEBUFFER, fout[i]);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tout[i], 0);
+    return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  };
+
+  do
+  {
+    if (!createImage || !destroyImage || !targetTexture)
+    {
+      fail("EGL image extensions missing");
+      break;
+    }
+    dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    EGLint maj, min;
+    if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, &maj, &min))
+    {
+      fail("eglInitialize failed");
+      break;
+    }
+    eglBindAPI(EGL_OPENGL_ES_API);
+    const EGLint ctxAttr[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
+    ctx = eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ctxAttr);
+    if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx))
+    {
+      fail("cannot create a surfaceless GLES 3.2 context");
+      break;
+    }
+
+    dev = open(DVFEL_DEV, O_RDWR | O_CLOEXEC);
+    ion = open(ION_DEV, O_RDONLY | O_CLOEXEC);
+    const int heapId = ion >= 0 ? IonHeapId(ion) : -1;
+    dvfel_zidoo_caps caps;
+    if (dev < 0 || heapId < 0)
+    {
+      fail("cannot open /dev/dvfel or find the codec_mm ION heap");
+      break;
+    }
+    if (!ZidooCaps(dev, caps))
+    {
+      fail("QUERY_CAPS failed");
+      break;
+    }
+    if (caps.registered || caps.decoder >= 0 || (caps.state & DVFEL_ZSTATE_ARMED))
+    {
+      // another player (the Zidoo player) holds the bridge
+      LOGE("the kernel's FEL bridge is in use (registered %u, decoder %d, state %#x)", caps.registered,
+           caps.decoder, caps.state);
+      fail("FEL bridge busy");
+      break;
+    }
+
+    // RGB10_A2 import as in GpuThread, tried on the first output buffer
+    const int want10 = PropInt(PROP_RGB10, 1);
+    const int firstImage = nimg;
+    bool imported10 = false;
+    if (want10)
+    {
+      fourcc = DRM_FORMAT_ABGR2101010;
+      quiet = true;
+      reg.out_fd[0] = IonAlloc(ion, heapId, DVFEL_BUF_SIZE(m_width, m_height));
+      imported10 = importTarget(0);
+      quiet = false;
+    }
+    const int taps = PropInt("debug.dvfp.taps", EL_TAPS) == 4 ? 4 : EL_TAPS;
+    bool rgb10 = imported10 && want10 != 2;
+    if (rgb10)
+      fel = felgpu_create_fmt(m_width, m_height, taps, FELGPU_BUF_RGB10A2);
+    if (!fel)
+    {
+      if (want10)
+      {
+        glDeleteFramebuffers(1, &fout[0]);
+        glDeleteTextures(1, &tout[0]);
+        fout[0] = tout[0] = 0;
+        while (nimg > firstImage)
+          destroyImage(dpy, images[--nimg]);
+        while (glGetError() != GL_NO_ERROR)
+        {
+        }
+        fourcc = DRM_FORMAT_ABGR8888;
+        rgb10 = false;
+      }
+      fel = felgpu_create(m_width, m_height, taps);
+    }
+    if (!fel)
+    {
+      fail("felgpu_create failed");
+      break;
+    }
+    reg.width = m_width;
+    reg.height = m_height;
+    reg.count = N;
+    reg.el_width = m_elWidth;
+    reg.el_height = m_elHeight;
+    bool ok = true;
+    for (int i = 0; i < N && ok; i++)
+    {
+      reg.in_fd[i] = IonAlloc(ion, heapId, DVFEL_BUF_SIZE(m_width, m_height));
+      tin[i] = reg.in_fd[i] >= 0 ? importTex(reg.in_fd[i], m_width, m_height) : 0;
+      if (reg.out_fd[i] < 0)
+        reg.out_fd[i] = IonAlloc(ion, heapId, DVFEL_BUF_SIZE(m_width, m_height));
+      ok = tin[i] && (tout[i] || importTarget(i));
+      reg.el_fd[i] = ok ? IonAlloc(ion, heapId, DVFEL_BUF_SIZE(m_elWidth, m_elHeight)) : -1;
+      tel[i] = reg.el_fd[i] >= 0 ? importTex(reg.el_fd[i], m_elWidth, m_elHeight) : 0;
+      ok = ok && tel[i];
+    }
+    if (!ok)
+    {
+      LOGE("ION allocation from heap %d or its import failed: %s", heapId, strerror(errno));
+      fail("cannot allocate or import the frame buffers");
+      break;
+    }
+    glFinish();
+    if (ioctl(dev, DVFEL_IOC_REG_BUFS, &reg) < 0)
+    {
+      LOGE("REG_BUFS failed: %s", strerror(errno));
+      fail("cannot register the buffers");
+      break;
+    }
+    registered = true;
+    // prepared execution (BEGIN_EXECUTE starts the GPU budget), the EL decoded
+    // by the kernel, optional (a failing EL leaves the base layer with the
+    // mapping) and sparse (access units without EL declared)
+    const uint32_t flags = DVFEL_ZARM_PREPARED | DVFEL_ZARM_HW_EL | DVFEL_ZARM_EL_OPTIONAL | DVFEL_ZARM_SPARSE;
+    dvfel_zidoo_session arm{};
+    int r = -1;
+    for (int i = 0; i < 100; i++) // EBUSY while a decoder is being set up: up to 1 s
+    {
+      arm = {0, flags};
+      r = ioctl(dev, DVFEL_ZIOC_ARM_V4L2, &arm);
+      if (r == 0 || errno != EBUSY)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const int armErr = r < 0 ? errno : 0;
+    if (armErr == EBUSY)
+    {
+      // a decoder is open (VLC: its HEVC decoder, before the first access unit
+      // showed the Dolby Vision): the session is armed when the player restarts
+      // the decoder (dvfp_restart_on_flush, dvfp_flush between stop and start)
+      ZidooCaps(dev, caps);
+      LOGI("ARM_V4L2 busy (a decoder is open: path %d, state %#x, vfm %u): the session is armed at the decoder's "
+           "restart",
+           caps.decoder, caps.state, caps.vfm_active);
+      arm.gen = 0;
+    }
+    else if (r < 0 || !arm.gen)
+    {
+      LOGE("ARM_V4L2 (flags %#x) failed: %s", flags, r < 0 ? strerror(armErr) : "no generation");
+      fail("cannot arm the FEL session");
+      break;
+    }
+    gen = arm.gen;
+    m_zReg = reg;
+    m_zArmFlags = flags;
+    m_zGen = gen;
+    m_zDev = dev;
+    m_zSessions = gen ? 1 : 0;
+    ready.set_value(true);
+    announced = true;
+    LOGI("GPU compositor ready (%s), session %u%s (flags %#x), %dx%d + EL %dx%d, buffers imported as %s",
+         reinterpret_cast<const char*>(glGetString(GL_RENDERER)), gen, gen ? " armed" : " registered, not armed yet",
+         flags, m_width, m_height, m_elWidth, m_elHeight, rgb10 ? "RGB10_A2" : "RGBA8");
+
+    std::shared_ptr<felgpu_meta> current;
+    int dither = -1, demo = -1, noGpu = 0;
+    auto nextCheck = std::chrono::steady_clock::now();
+    auto nextOverlay = nextCheck;
+    bool bound = false, ended = false;
+    int errLogged = 0, traceLeft = 0;
+    int64_t boundNs = 0;
+    uint32_t lastGen = gen;
+    struct Cadence
+    {
+      int64_t since{0}, lastNs{0}, lastPts{0}, step{0};
+      int n{0}, slow{0}, ptsJumps{0}, gpuN{0}, leadN{0}, leadShort{0};
+      double maxGap{0}, gapSum{0}, gpuSum{0}, gpuMax{0}, leadMin{0}, leadSum{0};
+    } cad;
+    cad.since = NowNs();
+    while (!m_stop)
+    {
+      if (m_zGen != lastGen && m_zGen)
+      {
+        // a new session (a seek): its decoder binds anew
+        lastGen = m_zGen;
+        bound = ended = false;
+        current = nullptr;
+      }
+      if (std::chrono::steady_clock::now() >= nextCheck)
+      {
+        nextCheck += std::chrono::seconds(1);
+        const int d = std::clamp(PropInt(PROP_DITHER, 1), 0, 2);
+        if (d != dither)
+        {
+          dither = d;
+          felgpu_set_dither(fel, d);
+        }
+        const int menu = DemoFile();
+        const int dm = menu >= 0 ? menu : m_demo || PropInt(PROP_DEMO, 0) == 1 ? 1 : 0;
+        if (dm != demo)
+        {
+          demo = dm;
+          felgpu_set_demo(fel, dm);
+          for (int line = 0; line < 2 * FELGPU_OVERLAY_LINES; line++)
+            felgpu_set_overlay(fel, line, "");
+          if (FILE* f = fopen(AppFile("dvfp_fel").c_str(), "w"))
+          {
+            fprintf(f, "demo=%d\n", dm);
+            fclose(f);
+          }
+          LOGI("demo mode %d", dm);
+        }
+        noGpu = PropInt(PROP_NOGPU, 0) == 1;
+      }
+
+      dvfel_job job{};
+      job.timeout_ms = 100;
+      if (ioctl(dev, DVFEL_IOC_WAIT_JOB, &job) < 0)
+      {
+        const int e = errno;
+        if (e == ETIMEDOUT || e == EINTR || e == ECANCELED)
+          continue;
+        if (e == EIO && !ended)
+        {
+          // the kernel ended the session: the decoder stopped (end of the
+          // playback, as with the Zidoo player), or a frame came too late
+          ended = true;
+          LOGI("the kernel ended the FEL session (WAIT_JOB: EIO)%s",
+               m_zFatal ? " after a late frame" : ": the decoder stopped");
+        }
+        else if (e != EIO && !((ended || !m_zGen) && e == ENODEV) && errLogged++ < 10)
+        {
+          LOGW("WAIT_JOB: %s", strerror(e));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        continue;
+      }
+      if (!bound)
+      {
+        bound = true;
+        boundNs = NowNs();
+        traceLeft = 125; // the first ~5 s, one line per frame (debug)
+        LOGI("the decoder is bound: first frame %ux%u at %lld us, flags %#x", job.width, job.height,
+             (long long)job.pts_us, job.flags);
+      }
+      double tGap = -1, tLead = -1, tGpu = -1; // this job, for the start's trace
+      {
+        // the frames' cadence as the kernel hands them out, every 5 s: the
+        // gaps between jobs (the decoder and the kernel's composition chain)
+        // and their pts steps (frames skipped or out of order)
+        const int64_t now = NowNs();
+        if (cad.lastNs)
+        {
+          const double gapMs = (now - cad.lastNs) / 1e6;
+          tGap = gapMs;
+          cad.maxGap = std::max(cad.maxGap, gapMs);
+          cad.gapSum += gapMs;
+          if (gapMs > 50)
+            cad.slow++;
+          const int64_t step = static_cast<int64_t>(job.pts_us) - cad.lastPts;
+          if (cad.step <= 0 && step > 0)
+            cad.step = step;
+          if (step <= 0 || (cad.step > 0 && step > cad.step * 3 / 2))
+            cad.ptsJumps++;
+        }
+        cad.lastNs = now;
+        cad.lastPts = static_cast<int64_t>(job.pts_us);
+        cad.n++;
+        if (now - cad.since >= 5000000000LL)
+        {
+          if (cad.n > 1)
+            LOGD("cadence: %d jobs in %.1f s, gap avg %.1f max %.1f ms, %d over 50 ms, %d pts jumps (step %lld us); "
+                 "gpu avg %.1f max %.1f ms; input lead min %.0f avg %.0f ms, %d under 100 ms",
+                 cad.n, (now - cad.since) / 1e9, cad.gapSum / (cad.n - 1), cad.maxGap, cad.slow, cad.ptsJumps,
+                 (long long)cad.step, cad.gpuN ? cad.gpuSum / cad.gpuN : 0.0, cad.gpuMax, cad.leadMin,
+                 cad.leadN ? cad.leadSum / cad.leadN : 0.0, cad.leadShort);
+          const int64_t lastNs = cad.lastNs, lastPts = cad.lastPts, step = cad.step;
+          cad = {};
+          cad.since = now;
+          cad.lastNs = lastNs;
+          cad.lastPts = lastPts;
+          cad.step = step;
+        }
+      }
+      const int64_t pts = static_cast<int64_t>(job.pts_us);
+      const bool haveEl = (job.flags & DVFEL_ZJOB_EL) != 0;
+      if (job.flags & DVFEL_ZJOB_EL_MISSING)
+        m_zElMissing++;
+      std::shared_ptr<felgpu_meta> meta;
+      {
+        std::lock_guard<std::mutex> lock(m_lock);
+        auto m = FindPts(m_metaByPts, pts);
+        if (m != m_metaByPts.end())
+        {
+          meta = m->second;
+          // the frames come in display order: the older mappings are done
+          m_metaByPts.erase(m_metaByPts.begin(), m);
+        }
+        // the input's lead: how long before this job its access unit came
+        auto c = FindPts(m_zCommitNs, pts);
+        if (c != m_zCommitNs.end())
+        {
+          const double leadMs = (NowNs() - c->second) / 1e6;
+          tLead = leadMs;
+          cad.leadMin = cad.leadN ? std::min(cad.leadMin, leadMs) : leadMs;
+          cad.leadSum += leadMs;
+          cad.leadN++;
+          if (leadMs < 100)
+            cad.leadShort++;
+          m_zCommitNs.erase(m_zCommitNs.begin(), c);
+        }
+      }
+      if (!meta && m_noCrcLogged < 10)
+      {
+        m_noCrcLogged++;
+        LOGI("frame at %lld us (flags %#x): no RPU of that pts", (long long)pts, job.flags);
+      }
+
+      dvfel_zidoo_begin begin{m_zGen.load(), job.id};
+      if (ioctl(dev, DVFEL_ZIOC_BEGIN, &begin) < 0)
+      {
+        // more than 1 s after its post, or the session changed: the kernel
+        // shows it without us
+        m_zBeginErrors++;
+        if (errLogged++ < 10)
+          LOGW("BEGIN_EXECUTE of job %u (%lld us): %s", job.id, (long long)pts, strerror(errno));
+        continue;
+      }
+      dvfel_job_done done{job.id, DVFEL_DONE_PASSTHROUGH};
+      if (job.buf < static_cast<uint32_t>(N) && meta && !noGpu)
+      {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (haveEl && meta->use_el)
+        {
+          if (meta != current)
+          {
+            felgpu_set_meta(fel, meta.get());
+            current = meta;
+          }
+          felgpu_set_el_tex(fel, tel[job.buf]);
+          m_composed++;
+          m_elDecoded++;
+        }
+        else
+        {
+          // no EL picture for the frame: its mapping without the residual
+          felgpu_meta mapping = *meta;
+          mapping.use_el = 0;
+          felgpu_set_meta(fel, &mapping);
+          current = nullptr;
+          m_mappedOnly++;
+          m_passthrough++;
+        }
+        felgpu_set_active_area(fel, meta->l5[0] >= 0 ? meta->l5 : nullptr);
+        felgpu_run(fel, tin[job.buf], fout[job.buf]);
+        glFinish();
+        const float ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        felgpu_stats stats;
+        if (demo == 1 && felgpu_get_stats(fel, &stats) && std::chrono::steady_clock::now() >= nextOverlay)
+        {
+          nextOverlay = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+          SetDemoOverlay(fel, stats, *meta);
+        }
+        {
+          std::lock_guard<std::mutex> lock(m_lock);
+          m_gpuMsSum += ms;
+          m_gpuMsMax = std::max(m_gpuMsMax, ms);
+        }
+        if (m_gpuMs.size() < 1000000)
+          m_gpuMs.push_back(ms);
+        cad.gpuN++;
+        cad.gpuSum += ms;
+        cad.gpuMax = std::max<double>(cad.gpuMax, ms);
+        tGpu = ms;
+        done.status = DVFEL_DONE_COMPOSED;
+      }
+      else
+      {
+        m_passthrough++;
+        m_noCrc++;
+      }
+      const int doneRet = ioctl(dev, DVFEL_IOC_JOB_DONE, &done);
+      if (traceLeft > 0)
+      {
+        // the start, frame by frame: where its time goes
+        traceLeft--;
+        LOGD("start %3d: +%5.0f ms pts %8lld ms gap %5.1f gpu %5.1f lead %5.0f flags %#x%s", 125 - traceLeft,
+             (NowNs() - boundNs) / 1e6, (long long)(pts / 1000), tGap, tGpu, tLead, job.flags,
+             doneRet < 0 ? " DONE-ERR" : "");
+      }
+      if (doneRet < 0)
+      {
+        m_zDoneErrors++;
+        if (errno == ETIMEDOUT && !m_zFatal)
+        {
+          m_zFatal = true;
+          LOGE("job %u composed after the kernel's gpu_timeout_ms: the FEL session failed", job.id);
+        }
+        else if (errno != ENODEV && errno != ECANCELED && errLogged++ < 10)
+        {
+          // (ENODEV, ECANCELED: the decoder stopped with the job in work, a seek)
+          LOGW("JOB_DONE of job %u: %s", job.id, strerror(errno));
+        }
+      }
+    }
+  } while (false);
+
+  if (dev >= 0)
+  {
+    std::lock_guard<std::mutex> sess(m_zSessLock);
+    m_zDev = -1;
+    gen = m_zGen;
+    if (gen)
+    {
+      // DISARM unregisters as well
+      dvfel_zidoo_session disarm{gen, 0};
+      if (ioctl(dev, DVFEL_ZIOC_DISARM, &disarm) < 0)
+      {
+        LOGW("DISARM of session %u: %s", gen, strerror(errno));
+        ioctl(dev, DVFEL_IOC_UNREG_BUFS);
+      }
+    }
+    else if (registered)
+    {
+      ioctl(dev, DVFEL_IOC_UNREG_BUFS);
+    }
+    close(dev);
+  }
+  m_zGen = 0;
+  if (fel)
+    felgpu_destroy(fel);
+  if (ctx != EGL_NO_CONTEXT)
+  {
+    glDeleteFramebuffers(N, fout);
+    glDeleteTextures(N, tin);
+    glDeleteTextures(N, tout);
+    glDeleteTextures(N, tel);
+    for (int i = 0; i < nimg; i++)
+      destroyImage(dpy, images[i]);
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroyContext(dpy, ctx);
+  }
+  for (int i = 0; i < DVFEL_MAX_BUFS; i++)
+  {
+    if (reg.in_fd[i] >= 0)
+      close(reg.in_fd[i]);
+    if (reg.out_fd[i] >= 0)
+      close(reg.out_fd[i]);
+    if (reg.el_fd[i] >= 0)
+      close(reg.el_fd[i]);
+  }
+  if (ion >= 0)
+    close(ion);
+  if (!announced)
+    ready.set_value(false);
+}
+
+#endif // DVFP_ZIDOO
+
 void dvfp::GpuThread(std::promise<bool> ready)
 {
   pthread_setname_np(pthread_self(), "dvfp-gpu");
@@ -2904,12 +3991,23 @@ const char* dvfp_module_version(char* buf, size_t size)
   if (!buf || !size)
     return buf;
   const std::string v = ReadLine("/sys/module/dvfel/version");
-  snprintf(buf, size, "%s", v.c_str());
+  // the Zidoo firmware's module has no version file
+  snprintf(buf, size, "%s", !v.empty() ? v.c_str() : IsZidoo() ? "aml_dvfel (Zidoo)" : "");
   return buf;
 }
 
 int dvfp_available(void)
 {
+#if DVFP_ZIDOO
+  if (IsZidoo())
+  {
+    // the decoder's frames carry the MediaCodec presentation times only with
+    // the usepts setting: on, or set for the playback (ZidooUsePtsAcquire)
+    if (!ZidooUsePtsPossible())
+      return 0;
+    return access(ION_DEV, R_OK) == 0;
+  }
+#endif
   const std::string v = ReadLine("/sys/module/dvfel/version");
   // versions are dates (YYYY.MM.DD[.n]): compare as strings
   if (IsSc2()) // the Dolby Vision core composes: no GPU buffers (ION)
@@ -3043,6 +4141,11 @@ void dvfp_flush(dvfp* h)
 {
   if (h)
     h->Flush();
+}
+
+int dvfp_restart_on_flush(const dvfp* h)
+{
+  return h && h->RestartOnFlush() ? 1 : 0;
 }
 
 void dvfp_get_stats(const dvfp* h, struct dvfp_stats* stats)
