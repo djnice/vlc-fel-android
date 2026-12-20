@@ -3439,10 +3439,10 @@ out_vf:
 	return copy_to_user(arg, &r, sizeof(r)) ? -EFAULT : 0;
 }
 
-#ifdef DVFEL_KERNEL_54
-/* dynamic HDR10 -> SDR tone mapping (Android): "dtm 1 <nits>" written to /dev/dvfel */
-#include "dvfel_dtm.c"
-#else
+/*
+ * The video processor (the dynamic tone mapping, dvfel_dtm.c) is a module of its own since 2026.12.20.1: dvfel_vp
+ * (kernel/vp), /dev/dvfel_vp - beside a firmware's dvfel, updated on its own. 2026.12.13.1 .. 2026.12.18.x had it here.
+ */
 static ssize_t dvfel_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
 {
 	return -EOPNOTSUPP;
@@ -3450,7 +3450,6 @@ static ssize_t dvfel_write(struct file *f, const char __user *ubuf, size_t len, 
 static void dtm_release(struct file *f) { }
 static void dtm_init(void) { }
 static void dtm_exit(void) { }
-#endif
 
 static long dvfel_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {

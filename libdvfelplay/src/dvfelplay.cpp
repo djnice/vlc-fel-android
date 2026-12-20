@@ -96,7 +96,7 @@
 #define DRM_FORMAT_ABGR2101010 0x30334241 /* 'AB30' */
 #endif
 
-#define DVFP_VERSION "2026.12.19.1"
+#define DVFP_VERSION "2026.12.20.1"
 
 namespace
 {

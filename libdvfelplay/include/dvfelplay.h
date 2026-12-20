@@ -102,6 +102,11 @@ DVFP_EXPORT const char* dvfp_module_version(char* buf, size_t size);
  * the outcome for the user. A firmware that brings the module itself (Dune HD
  * r25 on, plugin s928x_dvfel) keeps its own: its module, of any version, is
  * READY, and nothing is installed there (FAILED when it is not loaded).
+ * A build with the video processor module (dvfel_vp, S928X) loads it beside
+ * a usable FEL module on a Dune HD firmware, after the user allowed it once
+ * (title "Video processor"; r25: until the next boot, files/dvfel_vp_allowed
+ * keeps the answer for the app's reload; R24/R22: installed with a boot
+ * script); its outcome does not change the return value.
  * Not a Dune HD firmware: a loaded module of any version is READY (one built
  * for that kernel), and without one nothing is offered (DECLINED, no root
  * question).

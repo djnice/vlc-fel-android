@@ -8,6 +8,9 @@
  * /system/xbin/dunehd/init service itself). A newer module is never
  * replaced by an older one. A firmware that brings the module itself (Dune
  * HD r25 on: the plugin s928x_dvfel) keeps it: nothing is installed there.
+ * The video processor (dynamic tone mapping and the rest, a module of its own
+ * since 2026.12.20.1: dvfel_vp) is loaded beside the FEL module, the
+ * firmware's too, after the user allowed it once (VpStep).
  * On an Amlogic SC2 (S905X4) the SC2 module is installed instead (another
  * kernel, composition by the Dolby Vision core).
  */
@@ -16,6 +19,7 @@
 
 #include "dvfel_sc2_uapi.h"
 #include "dvfel_uapi.h"
+#include "dvfel_vp_version.h"
 
 #include <chrono>
 #include <cstdarg>
@@ -38,6 +42,10 @@ extern "C" const unsigned char dvfp_ko_start[], dvfp_ko_end[];
 #ifdef DVFP_HAVE_KO_SC2
 // the SC2 module (module_blob_sc2.S)
 extern "C" const unsigned char dvfp_ko_sc2_start[], dvfp_ko_sc2_end[];
+#endif
+#ifdef DVFP_HAVE_VP_KO
+// the video processor module dvfel_vp (module_blob_vp.S)
+extern "C" const unsigned char dvfp_vp_ko_start[], dvfp_vp_ko_end[];
 #endif
 
 namespace
@@ -76,7 +84,22 @@ const unsigned char* BundledKo(size_t& size)
 #endif
   return nullptr;
 }
+
+// the bundled video processor module (S928X only; nullptr: none in this build)
+const unsigned char* BundledVp(size_t& size)
+{
+  size = 0;
+#ifdef DVFP_HAVE_VP_KO
+  if (!IsSc2())
+  {
+    size = dvfp_vp_ko_end - dvfp_vp_ko_start;
+    return dvfp_vp_ko_start;
+  }
+#endif
+  return nullptr;
+}
 constexpr const char* DVFEL_DEV = "/dev/dvfel";
+constexpr const char* VP_DEV = "/dev/dvfel_vp";
 // the Dune firmware's switch for su (its sud daemon): "" (default) or "1" on
 constexpr const char* ROOT_PROP = "persist.vendor.root_access";
 
@@ -144,29 +167,52 @@ chmod 666 /dev/dvfel || exit 7
 echo "dvfel $(cat /sys/module/dvfel/version 2>/dev/null) ready"
 )SH";
 
-// run as root on a firmware whose plugin s928x_dvfel loads an older module at
-// every boot: $1 = the bundled module, loaded in its place until the next boot
-// (nothing installed: the plugin removes boot scripts and loads its own again)
-constexpr const char* FW_UPDATE_SCRIPT = R"SH(#!/system/bin/sh
+/*
+ * run as root: $1 = the video processor module (dvfel_vp), loaded beside the
+ * FEL module; $2 = "persist": installed with a boot script of its own as well
+ * (R24 / R22: the firmware runs config/boot at every boot); without it loaded
+ * until the next boot (r25: the plugins' boot removes ours; the app loads it
+ * again at its start). A dvfel with the video processor built in (2026.12.13.1
+ * .. 2026.12.18.x) serves instead: nothing loaded.
+ */
+constexpr const char* VP_SCRIPT = R"SH(#!/system/bin/sh
 KO="$1"
-FW=/system/dunehd/firmware_ext/plugins/s928x_dvfel/dvfel.ko
-echo "firmware module $(cat /sys/module/dvfel/version 2>/dev/null), bundled $(strings "$KO" 2>/dev/null | sed -n 's/^version=//p' | head -1)"
-if [ -d /sys/module/dvfel ]; then
-  rmmod dvfel || { echo "the loaded module is in use, try again after a reboot"; exit 4; }
+if [ -e /sys/module/dvfel/parameters/dtm_on ]; then
+  echo "dvfel $(cat /sys/module/dvfel/version) has the video processor built in: dvfel_vp not loaded"
+  exit 0
+fi
+echo "dvfel_vp loaded: $(cat /sys/module/dvfel_vp/version 2>/dev/null), bundled $(strings "$KO" 2>/dev/null | sed -n 's/^version=//p' | head -1)"
+if [ -d /sys/module/dvfel_vp ]; then
+  rmmod dvfel_vp || { echo "the loaded video processor is in use, try again after a reboot"; exit 4; }
 fi
 if ! insmod "$KO"; then
   echo "insmod failed:"
-  dmesg | grep -i dvfel | tail -3
-  insmod "$FW" 2>/dev/null && echo "the firmware's module is loaded again"
-  i=0
-  while [ ! -e /dev/dvfel ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-  chmod 666 /dev/dvfel
+  dmesg | grep -i dvfel_vp | tail -3
   exit 5
 fi
 i=0
-while [ ! -e /dev/dvfel ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-chmod 666 /dev/dvfel || exit 7
-echo "dvfel $(cat /sys/module/dvfel/version 2>/dev/null) ready until the next boot"
+while [ ! -e /dev/dvfel_vp ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+chmod 666 /dev/dvfel_vp || exit 7
+if [ "$2" = persist ]; then
+  FSP=$(sed -n 's/^FSP=//p' /system/xbin/dunehd/init 2>/dev/null | head -1)
+  [ -n "$FSP" ] || FSP=/data/data/com.dunehd.app
+  D=$FSP/config
+  mkdir -p "$D/dvfel" "$D/boot" && chmod 755 "$D/dvfel" "$D/boot" || exit 3
+  INST="$D/dvfel/dvfel_vp.ko"
+  cmp -s "$KO" "$INST" || { cp "$KO" "$INST.tmp" && chmod 644 "$INST.tmp" && mv "$INST.tmp" "$INST" || exit 6; }
+  cat > "$D/boot/dvfel_vp.sh" <<EOS
+#!/system/bin/sh
+# the video processor module (dvfel_vp: tone mapping, scene colour, black bars), beside dvfel
+[ -e /sys/module/dvfel/parameters/dtm_on ] && exit 0
+insmod $INST || exit 1
+i=0
+while [ ! -e /dev/dvfel_vp ] && [ \$i -lt 50 ]; do sleep 0.1; i=\$((i + 1)); done
+chmod 666 /dev/dvfel_vp
+EOS
+  chmod 755 "$D/boot/dvfel_vp.sh"
+  echo "installed to $INST with its boot script"
+fi
+echo "dvfel_vp $(cat /sys/module/dvfel_vp/version 2>/dev/null) ready"
 )SH";
 
 void Log(int prio, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -214,12 +260,10 @@ std::string ReadLine(const std::string& path)
 /*
  * The Dune HD firmware brings the module itself (r25 on) as the plugin
  * s928x_dvfel: at every boot it removes our boot script and loads its own
- * module, unloading any other version. Its module is used as it is while it is
- * at least as new as the bundled one. An older one (it lacks what the player's
- * newer features need) is replaced by the bundled one until the next boot,
- * after the user allowed it once (root access is switched on for a moment at
- * the first start after each boot); declined, or on a failure, the firmware's
- * module is used.
+ * module, unloading any other version. Its module is used as it is, of any
+ * version: what the player's newer features need is the video processor,
+ * a module of its own loaded beside it (VpStep). (2026.12.18.1 .. 2026.12.19.1
+ * replaced the firmware's module by the bundled one instead.)
  */
 constexpr const char* FW_PLUGIN = "/system/dunehd/firmware_ext/plugins/s928x_dvfel/dune_plugin.xml";
 
@@ -286,10 +330,10 @@ std::string AppDir()
 }
 
 /*
- * The question on a firmware whose plugin loads an older module: what the bundled one adds to the loaded one (the
- * module versions that brought each), and what allowing it means
+ * The video processor's question: what the bundled module brings beside the loaded one ([loaded]: its version, ""
+ * none; the module versions that brought each), and what allowing it means ([persist]: installed for good, R24)
  */
-std::string FwUpdateQuestion(const std::string& loaded, const char* bundled)
+std::string VpQuestion(const std::string& loaded, bool persist)
 {
   static const struct
   {
@@ -308,18 +352,129 @@ std::string FwUpdateQuestion(const std::string& loaded, const char* bundled)
   for (const auto& f : features)
     if (loaded < f.since)
       list += std::string("\n• ") + f.what;
-  return "This player's firmware loads the Dolby Vision kernel module " + loaded + ". The one bundled with this app (" +
-         bundled + ") adds what the app's video processor needs:" +
-         (list.empty() ? std::string("\n• its fixes since then") : list) +
-         "\n\nIt can be loaded in place of the firmware's at the first start after each restart of the player: root "
-         "access is switched on for a moment and off again, without asking again. Without it Dolby Vision FEL plays "
-         "as before, the video processor is off. Allow it?";
+  return std::string("This app's video processor needs its own kernel module (dvfel_vp ") + DVFEL_VP_VERSION +
+         (loaded.empty() ? std::string("") : ", in place of the loaded " + loaded) + "), loaded beside the Dolby Vision "
+         "FEL module:" + (list.empty() ? std::string("\n• its fixes since then") : list) +
+         (persist ? "\n\nIt is installed once, with root access switched on for a moment and off again."
+                  : "\n\nIt is loaded at the first start after each restart of the player: root access is switched on "
+                    "for a moment and off again, without asking again.") +
+         " Without it Dolby Vision FEL plays as before, the video processor is off. Allow it?";
 }
 
 void SetMsg(char* msg, size_t size, const char* text)
 {
   if (msg && size)
     snprintf(msg, size, "%s", text);
+}
+
+/*
+ * The video processor module (dvfel_vp) beside a usable FEL module, on a Dune HD S928X firmware: loaded when it is
+ * missing or older than the bundled one, after the user allowed it once ("<bundled> over <loaded or none>": an answer
+ * is for that pair only); [persist]: installed with a boot script (R24 / R22), else until the next boot (r25: the app
+ * loads it again at its start, files/dvfel_vp_allowed). [allowed]: the user's yes to the FEL module's installation
+ * just now covers it. Once per process; its outcome only logged - Dolby Vision FEL plays either way
+ */
+void VpStep(const std::string& d, dvfp_ask_fn ask, void* opaque, bool persist, bool allowed = false)
+{
+  static int vresult = 1; // > 0: not tried in this process
+  size_t koSize = 0;
+  const unsigned char* koData = BundledVp(koSize);
+  if (vresult <= 0 || !koData || !koSize || IsSc2() || !DuneFirmware() || ZidooModule() || d.empty())
+    return;
+  if (access("/sys/module/dvfel/parameters/dtm_on", F_OK) == 0)
+  {
+    Log(ANDROID_LOG_INFO, "dvfel %s has the video processor built in: dvfel_vp not loaded",
+        ReadLine("/sys/module/dvfel/version").c_str());
+    vresult = DVFP_MODULE_READY;
+    return;
+  }
+  const std::string loaded = ReadLine("/sys/module/dvfel_vp/version");
+  if (!loaded.empty() && loaded >= std::string(DVFEL_VP_VERSION) && access(VP_DEV, R_OK | W_OK) == 0)
+  {
+    Log(ANDROID_LOG_INFO, "video processor dvfel_vp %s loaded", loaded.c_str());
+    vresult = DVFP_MODULE_READY;
+    return;
+  }
+  const std::string key = std::string(DVFEL_VP_VERSION) + " over " + (loaded.empty() ? "none" : loaded),
+                    ko = d + "/dvfel_vp.ko", script = d + "/dvfel_vp_load.sh", declinedF = d + "/dvfel_vp_declined",
+                    allowedF = d + "/dvfel_vp_allowed";
+  {
+    std::ofstream f(ko, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(koData), static_cast<std::streamsize>(koSize));
+    std::ofstream sc(script, std::ios::trunc);
+    sc << VP_SCRIPT;
+    if (!f || !sc)
+    {
+      Log(ANDROID_LOG_WARN, "video processor: cannot write its files");
+      vresult = DVFP_MODULE_FAILED;
+      return;
+    }
+  }
+  if (access("/system/bin/su", X_OK) != 0 && access("/system/xbin/su", X_OK) != 0)
+  {
+    Log(ANDROID_LOG_WARN, "video processor: no su, dvfel_vp not loaded");
+    vresult = DVFP_MODULE_NO_ROOT;
+    return;
+  }
+  std::string previous;
+  bool switched = false;
+  if (!SuWorks())
+  {
+    if (!allowed && ReadLine(declinedF) == key)
+    {
+      Log(ANDROID_LOG_INFO, "video processor: dvfel_vp %s declined earlier", key.c_str());
+      vresult = DVFP_MODULE_DECLINED;
+      return;
+    }
+    const bool yes = allowed || ReadLine(allowedF) == key ||
+                     (ask && ask(opaque, "Video processor", VpQuestion(loaded, persist).c_str()) > 0);
+    if (!yes)
+    {
+      std::ofstream(declinedF, std::ios::trunc) << key << '\n';
+      Log(ANDROID_LOG_INFO, "video processor: dvfel_vp declined");
+      vresult = DVFP_MODULE_DECLINED;
+      return;
+    }
+    std::ofstream(allowedF, std::ios::trunc) << key << '\n';
+    Run(std::string("getprop ") + ROOT_PROP, nullptr, &previous);
+    Run(std::string("setprop ") + ROOT_PROP + " 1", "root access");
+    switched = true;
+    bool ok = false;
+    for (int i = 0; i < 20 && !ok; i++)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      ok = SuWorks();
+    }
+    if (!ok)
+    {
+      Run(std::string("setprop ") + ROOT_PROP + " '" + previous + "'", "root access");
+      Log(ANDROID_LOG_WARN, "video processor: root access could not be switched on");
+      vresult = DVFP_MODULE_NO_ROOT;
+      return;
+    }
+  }
+  else
+  {
+    std::ofstream(allowedF, std::ios::trunc) << key << '\n';
+  }
+  const int rc = Run("timeout 60 su -c 'sh " + script + " " + ko + (persist ? " persist" : "") + "'", "video processor");
+  if (switched)
+  {
+    Run(std::string("setprop ") + ROOT_PROP + " '" + previous + "'", "root access");
+    Log(ANDROID_LOG_INFO, "root access restored to '%s'", previous.c_str());
+  }
+  const std::string now = ReadLine("/sys/module/dvfel_vp/version");
+  if (now >= std::string(DVFEL_VP_VERSION) && access(VP_DEV, R_OK | W_OK) == 0)
+  {
+    unlink(declinedF.c_str());
+    Log(ANDROID_LOG_INFO, "video processor dvfel_vp %s loaded%s", now.c_str(), persist ? " and installed" : " until the next boot");
+    vresult = DVFP_MODULE_INSTALLED;
+  }
+  else
+  {
+    Log(ANDROID_LOG_WARN, "video processor: dvfel_vp not loaded (status %d)", rc);
+    vresult = DVFP_MODULE_FAILED;
+  }
 }
 } // namespace
 
@@ -333,6 +488,26 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
   std::lock_guard<std::mutex> l(lock);
 
   SetMsg(msg, msg_size, "");
+  const std::string d = dir && *dir ? std::string(dir) : AppDir();
+  // (r25: the firmware's FEL module of any version, the video processor beside it)
+  if (FirmwareModule() && !ZidooModule())
+  {
+    if (!Usable())
+    {
+      Log(ANDROID_LOG_WARN, "the firmware's plugin s928x_dvfel provides the kernel module, "
+                            "but none is usable: not installed here");
+      SetMsg(msg, msg_size, "the kernel module of the firmware (plugin S928X DV FEL) is not loaded");
+      return DVFP_MODULE_FAILED;
+    }
+    if (!fw_logged)
+    {
+      Log(ANDROID_LOG_INFO, "kernel module %s loaded (firmware with the plugin s928x_dvfel)",
+          ReadLine("/sys/module/dvfel/version").c_str());
+      fw_logged = true;
+    }
+    VpStep(d, ask, opaque, false);
+    return DVFP_MODULE_READY;
+  }
   if (Ready())
   {
     if (ZidooModule() && !fw_logged)
@@ -340,27 +515,9 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
       Log(ANDROID_LOG_INFO, "the Zidoo firmware's kernel module (aml_dvfel): nothing to install");
       fw_logged = true;
     }
-    else if (FirmwareModule() && !fw_logged)
-    {
-      Log(ANDROID_LOG_INFO, "kernel module %s loaded (firmware with the plugin s928x_dvfel)",
-          ReadLine("/sys/module/dvfel/version").c_str());
-      fw_logged = true;
-    }
+    VpStep(d, ask, opaque, true);
     return DVFP_MODULE_READY;
   }
-  const bool fwUpdate = FirmwareModule();
-  // (r25: an answer is for this bundled module over this firmware module)
-  const std::string answerKey = std::string(BundledVersion()) + (fwUpdate ? " over " + ReadLine("/sys/module/dvfel/version") : std::string());
-  if (fwUpdate && !Usable())
-  {
-    Log(ANDROID_LOG_WARN, "the firmware's plugin s928x_dvfel provides the kernel module, "
-                          "but none is usable: not installed here");
-    SetMsg(msg, msg_size, "the kernel module of the firmware (plugin S928X DV FEL) is not loaded");
-    return DVFP_MODULE_FAILED;
-  }
-  // (the firmware's older module: kept when ours cannot take its place)
-  if (fwUpdate && result <= 0)
-    return DVFP_MODULE_READY;
   if (!DuneFirmware())
   {
     if (!fw_logged)
@@ -387,34 +544,19 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
                                                          : "installation failed (see the log)");
     return result;
   }
-  const std::string d = dir && *dir ? std::string(dir) : AppDir();
   if (d.empty())
   {
     SetMsg(msg, msg_size, "no app directory for the installation");
     return result = DVFP_MODULE_FAILED;
   }
-  const std::string ko = d + "/dvfel.ko", script = d + "/dvfel_install.sh",
-                    // (r25: its own answer, with the firmware module it was given for)
-                    declined = d + (fwUpdate ? "/dvfel_fw_update_declined" : "/dvfel_root_declined"),
-                    // (r25: the answer to the question at every boot, kept)
-                    allowed = d + "/dvfel_fw_update_allowed";
-  // the firmware's older module: used, whatever goes wrong here
-  auto keepFw = [&](int r, const char* why) {
-    result = r;
-    Log(ANDROID_LOG_INFO, "the firmware's kernel module %s is used: %s",
-        ReadLine("/sys/module/dvfel/version").c_str(), why);
-    SetMsg(msg, msg_size, why);
-    return DVFP_MODULE_READY;
-  };
+  const std::string ko = d + "/dvfel.ko", script = d + "/dvfel_install.sh", declined = d + "/dvfel_root_declined";
   {
     std::ofstream f(ko, std::ios::binary | std::ios::trunc);
     f.write(reinterpret_cast<const char*>(koData), static_cast<std::streamsize>(koSize));
     std::ofstream s(script, std::ios::trunc);
-    s << (fwUpdate ? FW_UPDATE_SCRIPT : INSTALL_SCRIPT);
+    s << INSTALL_SCRIPT;
     if (!f || !s)
     {
-      if (fwUpdate)
-        return keepFw(DVFP_MODULE_FAILED, "cannot write the files for the newer module");
       SetMsg(msg, msg_size, "cannot write the installation files");
       return result = DVFP_MODULE_FAILED;
     }
@@ -422,8 +564,6 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
   if (access("/system/bin/su", X_OK) != 0 && access("/system/xbin/su", X_OK) != 0)
   {
     Log(ANDROID_LOG_WARN, "no su: the kernel module cannot be installed");
-    if (fwUpdate)
-      return keepFw(DVFP_MODULE_NO_ROOT, "no su on this player");
     SetMsg(msg, msg_size, "the kernel module cannot be installed: no su on this player");
     return result = DVFP_MODULE_NO_ROOT;
   }
@@ -435,34 +575,24 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
   bool switched = false;
   if (!SuWorks())
   {
-    if (ReadLine(declined) == answerKey)
+    if (ReadLine(declined) == BundledVersion())
     {
       Log(ANDROID_LOG_INFO, "root access off, the module installation was declined earlier");
-      if (fwUpdate)
-        return keepFw(DVFP_MODULE_DECLINED, "the newer kernel module was declined");
       SetMsg(msg, msg_size, "installation declined");
       return result = DVFP_MODULE_DECLINED;
     }
-    // (r25: asked once, the answer kept for every later boot)
-    const std::string question =
-        fwUpdate ? FwUpdateQuestion(ReadLine("/sys/module/dvfel/version"), version)
-                 : "To play Dolby Vision FEL with its enhancement layer, a kernel module is "
-                   "installed once. This needs root access, which is switched off on this "
-                   "player.\n\nSwitch root access on for the installation? It is switched off "
-                   "again afterwards.";
-    const bool yes = (fwUpdate && ReadLine(allowed) == answerKey) ||
-                     (ask && ask(opaque, "Dolby Vision FEL", question.c_str()) > 0);
+    const bool yes = ask && ask(opaque, "Dolby Vision FEL",
+                                "To play Dolby Vision FEL with its enhancement layer, a kernel module is "
+                                "installed once. This needs root access, which is switched off on this "
+                                "player.\n\nSwitch root access on for the installation? It is switched off "
+                                "again afterwards.") > 0;
     if (!yes)
     {
-      std::ofstream(declined, std::ios::trunc) << answerKey << '\n';
+      std::ofstream(declined, std::ios::trunc) << BundledVersion() << '\n';
       Log(ANDROID_LOG_INFO, "root access off, the module installation declined");
-      if (fwUpdate)
-        return keepFw(DVFP_MODULE_DECLINED, "the newer kernel module was declined");
       SetMsg(msg, msg_size, "not installed: FEL plays without the enhancement layer");
       return result = DVFP_MODULE_DECLINED;
     }
-    if (fwUpdate)
-      std::ofstream(allowed, std::ios::trunc) << answerKey << '\n';
     Run(std::string("getprop ") + ROOT_PROP, nullptr, &previous);
     Run(std::string("setprop ") + ROOT_PROP + " 1", "root access");
     switched = true;
@@ -477,8 +607,6 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
     if (!ok)
     {
       Run(std::string("setprop ") + ROOT_PROP + " '" + previous + "'", "root access");
-      if (fwUpdate)
-        return keepFw(DVFP_MODULE_NO_ROOT, "root access could not be switched on");
       SetMsg(msg, msg_size, "root access could not be switched on");
       return result = DVFP_MODULE_NO_ROOT;
     }
@@ -490,21 +618,18 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
     Run(std::string("setprop ") + ROOT_PROP + " '" + previous + "'", "root access");
     Log(ANDROID_LOG_INFO, "root access restored to '%s'", previous.c_str());
   }
-  // (r25: the module and its script kept - the app loads it again at its start after a reboot, when allowed)
-  if (!fwUpdate)
-    unlink(ko.c_str());
+  unlink(ko.c_str());
   if (!Ready())
   {
     Log(ANDROID_LOG_WARN, "kernel module installation failed (status %d)", rc);
-    if (fwUpdate && Usable())
-      return keepFw(DVFP_MODULE_FAILED, "the newer kernel module could not be loaded");
     SetMsg(msg, msg_size, "kernel module not installed (see the log, tag dvfelplay)");
     return result = DVFP_MODULE_FAILED;
   }
   unlink(declined.c_str());
-  Log(ANDROID_LOG_INFO, fwUpdate ? "kernel module %s loaded in the firmware's place until the next boot"
-                                 : "kernel module %s installed", version);
-  SetMsg(msg, msg_size, fwUpdate ? "newer kernel module loaded" : "kernel module installed");
+  Log(ANDROID_LOG_INFO, "kernel module %s installed", version);
+  SetMsg(msg, msg_size, "kernel module installed");
+  // (the video processor beside it: the user's yes just now covers it)
+  VpStep(d, ask, opaque, true, true);
   return result = DVFP_MODULE_INSTALLED;
 }
 

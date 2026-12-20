@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* the video processor module dvfel_vp, embedded (dvfp_module_install) */
+	.section .rodata.dvfp_vp_ko, "a"
+	.balign 16
+	.global dvfp_vp_ko_start
+	.hidden dvfp_vp_ko_start
+dvfp_vp_ko_start:
+	.incbin "@DVFEL_VP_KO@"
+	.global dvfp_vp_ko_end
+	.hidden dvfp_vp_ko_end
+dvfp_vp_ko_end:
+	.section .note.GNU-stack, "", %progbits

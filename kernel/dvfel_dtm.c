@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 djnice <djnice@freemail.hu>
 /*
- * dvfel_dtm.c - dynamic HDR10 -> SDR tone mapping (included by dvfel.c, Android 5.4 kernels only)
+ * dvfel_dtm.c - dynamic HDR10 -> SDR tone mapping: the video processor module dvfel_vp (vp/dvfel_vp.c includes it;
+ * dvfel.c did up to 2026.12.18.x), Android 5.4 kernels only
  *
  * When the display path converts HDR10 to SDR, Amlogic's amvecm asks a tone mapping algorithm for 149 OOTF
  * gains for every frame shown (tmo_fw_param_get()->pre_hdr10_tmo_alg; on the Dune firmwares the stock
