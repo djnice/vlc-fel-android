@@ -32,7 +32,7 @@
 #include <linux/types.h>
 
 /* module version (/sys/module/dvfel/version); compositors may require a minimum */
-#define DVFEL_VERSION		"2026.12.06.1"
+#define DVFEL_VERSION		"2026.12.10.1"
 
 #define DVFEL_MAX_BUFS		4
 /* bytes needed per buffer (includes a write-MIF margin) */
