@@ -316,6 +316,13 @@ the first MVC file is to play in 3D.
 
 ## Changes
 
+- **In the source: [CineFuze 2.0.1](https://github.com/djnice/cinefuze/releases/tag/v2.0.1)** (its libVLC is 2.0's with VLC
+  0095–0097; its libdvfelplay `2026.12.23.1` bundles the same kernel modules):
+  - libdvfelplay on Zidoo firmwares: a FEL picture is no longer released right when the display takes them - about one
+    start or seek in ten lost a few pictures a second at 24 Hz until the next seek.
+  - 0095: a decoder's picture of before a flush does not end the wait of a seek, so the clock starts with the new pictures.
+  - 0096, Android: a seek's first picture is shown at once, not released for a date of the old clock.
+  - 0097, live HLS: a playlist that goes on after a gap (a server or network outage) no longer ends the application.
 - **In the source: CineFuze 2.0** (its libVLC is built from exactly VLC 0001–0058, 0060–0073, 0078–0094 and
   libvlcjni 0001–0003; its libdvfelplay `2026.12.20.1` bundles `dvfel 2026.12.20.1` and `dvfel_vp 2026.12.20.1`):
   - **The video processor as a kernel module of its own** (`kernel/vp/`, `dvfel_vp`): loaded beside the FEL module -

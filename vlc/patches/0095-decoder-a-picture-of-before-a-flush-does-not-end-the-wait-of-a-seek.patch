@@ -1,0 +1,88 @@
+From 866ced1a265265a0a6497a20a6471262a5ba16cc Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Wed, 23 Dec 2026 14:18:40 +0000
+Subject: [PATCH] decoder: a picture of before a flush does not end the
+ wait of a seek
+
+At the end of a seek's buffering the input waits for each decoder's first
+pictures and starts the clock then. mediacodec gives its pictures from a
+thread of its own, and those still coming from before the seek, after the
+wait had begun but before the decoder thread did the flush, were taken
+for them: "Decoder wait done in 0 ms". That thread then waited in the
+decoder core with mediacodec's lock held, so that the flush itself began
+only once the clock ran.
+
+Where a flush starts the decoder anew (Dolby Vision FEL on the Zidoo
+firmwares, dvfp_restart_on_flush) the pictures came 0.5 to 1.3 s late: 40
+to 105 of them dropped after 17 of 28 seeks of a 4K 23.976 film, the
+picture still for that long while the sound played. Elsewhere it is the
+flush and the first pictures' decoding.
+
+Pictures given while a flush is still to be done are dropped.
+
+Message-Id: <20261223-decoder-stale-picture-seek-wait@djnice>
+---
+ src/input/decoder.c | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/src/input/decoder.c b/src/input/decoder.c
+index aa8e92c28c..c572459d58 100644
+--- a/src/input/decoder.c
++++ b/src/input/decoder.c
+@@ -1012,6 +1012,18 @@ static int DecoderQueueCc( decoder_t *p_videodec, block_t *p_cc,
+     return 0;
+ }
+ 
++/* A flush was asked for (a seek) and the decoder thread has not done it yet:
++ * what the decoder still gives is of before it */
++static bool DecoderFlushPending( decoder_owner_sys_t *p_owner )
++{
++    vlc_assert_locked( &p_owner->lock );
++
++    vlc_fifo_Lock( p_owner->p_fifo );
++    const bool b_pending = p_owner->flushing;
++    vlc_fifo_Unlock( p_owner->p_fifo );
++    return b_pending;
++}
++
+ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+                              unsigned *restrict pi_lost_sum )
+ {
+@@ -1053,6 +1065,19 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+     /* */
+     vlc_mutex_lock( &p_owner->lock );
+ 
++    /* A decoder giving its pictures from a thread of its own (mediacodec) may
++     * give some of before a seek once the wait for the seek's first ones has
++     * begun. They ended that wait, and the clock started without the seek's
++     * pictures: mediacodec's thread waited here with the decoder locked, the
++     * flush (a Zidoo's Dolby Vision FEL: a new decoder) began only then, and
++     * the pictures came up to 1.2 s late, 40 to 100 of them dropped. */
++    if( DecoderFlushPending( p_owner ) )
++    {
++        vlc_mutex_unlock( &p_owner->lock );
++        picture_Release( p_picture );
++        return -1;
++    }
++
+     if( p_owner->b_waiting && !p_owner->b_first )
+     {
+         p_owner->b_has_data = true;
+@@ -1062,6 +1087,14 @@ static int DecoderPlayVideo( decoder_t *p_dec, picture_t *p_picture,
+ 
+     DecoderWaitUnblock( p_dec );
+ 
++    /* (or it waited here when the next seek came) */
++    if( DecoderFlushPending( p_owner ) )
++    {
++        vlc_mutex_unlock( &p_owner->lock );
++        picture_Release( p_picture );
++        return -1;
++    }
++
+     if( p_owner->b_waiting )
+     {
+         assert( p_owner->b_first );
+-- 
+2.47.3
+

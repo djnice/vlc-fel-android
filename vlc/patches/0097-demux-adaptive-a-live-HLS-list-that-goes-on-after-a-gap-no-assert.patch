@@ -1,0 +1,40 @@
+From 0880525fd14d7200643017468755a49e3750de4f Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Wed, 23 Dec 2026 16:40:48 +0000
+Subject: [PATCH] demux: adaptive: a live HLS list that goes on after a gap: no
+ assert
+
+A live stream held longer than its playlist's window (a server or a
+network that did not answer for some 15 to 30 s) comes back with a list
+whose first segment is not the one after the last known. The gap's
+length was counted with the list's common segment duration, which a HLS
+list does not have: assert(duration) ended the whole application, while
+the stream played or while it was being stopped.
+
+The last known segment's duration is taken then.
+
+Message-Id: <20261223-adaptive-hls-gap-duration@djnice>
+---
+ modules/demux/adaptive/playlist/SegmentList.cpp | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/modules/demux/adaptive/playlist/SegmentList.cpp b/modules/demux/adaptive/playlist/SegmentList.cpp
+index beb402585d..36628387dc 100644
+--- a/modules/demux/adaptive/playlist/SegmentList.cpp
++++ b/modules/demux/adaptive/playlist/SegmentList.cpp
+@@ -130,9 +130,10 @@ void SegmentList::updateWith(AbstractMultipleSegmentBaseType *updated_,
+             if(cur->getSequenceNumber() != prevSegment->getSequenceNumber() + 1)
+             {
+                 assert(prevSegment->getSequenceNumber() < cur->getSequenceNumber());
+-                assert(duration);
++                /* a HLS list has no common duration: the last known segment's one */
++                const stime_t missing = duration ? duration : prevSegment->duration;
+                 uint64_t gap = cur->getSequenceNumber() - prevSegment->getSequenceNumber() - 1;
+-                cur->startTime = cur->startTime + duration * gap;
++                cur->startTime = cur->startTime + missing * gap;
+             }
+             prevSegment = cur;
+             addSegment(cur);
+-- 
+2.47.3
+

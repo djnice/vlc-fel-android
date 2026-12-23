@@ -1,0 +1,45 @@
+From 613edb802aedc18cad2d58e9f18b60a1b7a295f3 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Wed, 23 Dec 2026 14:18:41 +0000
+Subject: [PATCH] android: a seek's first picture, shown at once, not
+ released for a date of the old clock
+
+The first picture of a seek is forced: shown while the input waits for
+the decoders, before the clock is set for the seek. Its date is of the
+clock before that, up to the input's caching ahead. More than a second
+ahead it was released for now (0043), less than that for its date: the
+display held it until then and every picture behind it, 0.6 to 0.9 s
+without a new picture right after the seek, then some 60 dropped while
+they caught up (a Z9X 8K, about one seek in ten).
+
+A forced picture more than 60 ms ahead is released for now.
+
+Message-Id: <20261223-android-forced-picture-old-clock@djnice>
+---
+ modules/video_output/android/display.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/modules/video_output/android/display.c b/modules/video_output/android/display.c
+index 21162ac640..2f40722eec 100644
+--- a/modules/video_output/android/display.c
++++ b/modules/video_output/android/display.c
+@@ -1274,7 +1274,15 @@ static void Prepare(vout_display_t *vd, picture_t *picture,
+          * Dolby Vision picture of mediacodec is dated ahead of its display
+          * time (lead time), it would reach the display that much early and
+          * take the vsync of the frame before it (a drop). */
+-        if (picture->date - now <= INT64_C(1000000))
++        /* The first picture of a seek, shown at once (forced) while the others
++         * are waited for: its date is still of the clock before the seek's
++         * end. Less than a second ahead it was released for that date, the
++         * display held it that long with every picture behind it, and those
++         * came that much late (up to 0.9 s without a picture, then some 60
++         * dropped). (Forced as still in time: at most 25 ms ahead.) */
++        const vlc_tick_t max_ahead = picture->b_force ? INT64_C(60000)
++                                                      : INT64_C(1000000);
++        if (picture->date - now <= max_ahead)
+             AndroidOpaquePicture_ReleaseAtTime(picture->p_sys, picture->date);
+         else
+         {
+-- 
+2.47.3
+
