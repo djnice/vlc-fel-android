@@ -1,0 +1,39 @@
+From d32a0de519869c6dbc63ea617973d9bf2221dae3 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Tue, 15 Dec 2026 15:03:19 +0000
+Subject: [PATCH] smb2: no crash when the server cannot be reached
+
+libsmb2 tries to connect to several addresses (or to the same one, as
+getaddrinfo() returns it for each socket type) in parallel: the main loop
+then has several fds. When one failed, the error destroyed the context,
+but the loop went on with the next ready fd and gave NULL to
+smb2_service_fd(): a null dereference with a NAS that is off
+(EHOSTUNREACH on all of them at once).
+
+The loop now stops at the error.
+
+Message-Id: <20261215-smb2-connect-error-fds@djnice>
+---
+ modules/access/smb2.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/modules/access/smb2.c b/modules/access/smb2.c
+index a3d4920a97..8f9b4a9c96 100644
+--- a/modules/access/smb2.c
++++ b/modules/access/smb2.c
+@@ -272,7 +272,12 @@ vlc_smb2_mainloop(struct vlc_smb2_op *op)
+             {
+                 if (p_fds[i].revents
+                  && smb2_service_fd(op->smb2, p_fds[i].fd, p_fds[i].revents) < 0)
++                {
+                     VLC_SMB2_SET_ERROR(op, "smb2_service", -EINVAL);
++                    /* The smb2 context is destroyed: the next fds (several
++                     * connections tried in parallel) were its own */
++                    break;
++                }
+             }
+         }
+     }
+-- 
+2.47.3
+

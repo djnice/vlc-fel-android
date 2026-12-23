@@ -1,0 +1,126 @@
+From 6bb71a363166ceea8b92b4c18ee49a4cfd84c0f4 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Sun, 13 Dec 2026 12:40:04 +0000
+Subject: [PATCH] mp4: a Dolby Vision dual track's enhancement layer read a
+ chunk at a time
+
+The enhancement layer track of a dual track file was read a sample at a
+time: a seek to the EL sample and back to the base layer for each
+picture. Over a network share the stream's buffer was read again at
+each seek: the input ran at two to four times the film's bitrate (200-400
+Mbit/s for a 90 Mbit/s film) and the playback buffered after seeks.
+
+The EL is now read at once from the sample needed to its chunk's end (at
+most 16 MiB), its samples taken from that block: one seek there and back
+a chunk.
+
+Message-Id: <20261213-mp4-dovi-el-chunk-read@djnice>
+---
+ modules/demux/mp4/mp4.c | 70 +++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 67 insertions(+), 3 deletions(-)
+
+diff --git a/modules/demux/mp4/mp4.c b/modules/demux/mp4/mp4.c
+index d8f342e6e1..b714ad4737 100644
+--- a/modules/demux/mp4/mp4.c
++++ b/modules/demux/mp4/mp4.c
+@@ -117,6 +117,10 @@ struct demux_sys_t
+         mp4_track_t *p_el;
+         unsigned     i_merged;
+         unsigned     i_missed;
++        /* the EL samples read at once: from a sample to its chunk's end */
++        block_t     *p_chunk;
++        uint64_t     i_chunk_pos;
++        unsigned     i_chunk_reads;
+     } dv;
+ 
+     /* */
+@@ -817,6 +821,64 @@ static void DVSetupDualTrack( demux_t *p_demux )
+     }
+ }
+ 
++#define DV_CHUNK_MAX (16 * 1024 * 1024)
++
++/* the EL sample of i_size bytes at i_pos, the sample its track is on: from
++ * the EL read at once, from that sample to its chunk's end (at most
++ * DV_CHUNK_MAX) - one seek there and back for a chunk instead of one for
++ * each picture: over a network share the stream's buffer was read again at
++ * each, two to four times the film's bitrate, and seeks waited for it */
++static block_t *DVChunkSample( demux_t *p_demux, mp4_track_t *p_el,
++                               uint64_t i_pos, uint32_t i_size )
++{
++    demux_sys_t *p_sys = p_demux->p_sys;
++    block_t *p_chunk = p_sys->dv.p_chunk;
++
++    if( !p_chunk || i_pos < p_sys->dv.i_chunk_pos ||
++        i_pos + i_size > p_sys->dv.i_chunk_pos + p_chunk->i_buffer )
++    {
++        if( p_chunk )
++            block_Release( p_chunk );
++        p_sys->dv.p_chunk = p_chunk = NULL;
++
++        /* to the chunk's end, its samples' sizes from the one at i_pos */
++        uint64_t i_end = i_pos + i_size;
++        const mp4_chunk_t *ck = &p_el->chunk[p_el->i_chunk];
++        if( !p_el->i_sample_size && p_el->p_sample_size )
++        {
++            const uint32_t i_last = __MIN( ck->i_sample_first + ck->i_sample_count,
++                                           p_el->i_sample_count );
++            for( uint32_t i = p_el->i_sample + 1; i < i_last; i++ )
++            {
++                if( i_end + p_el->p_sample_size[i] - i_pos > DV_CHUNK_MAX )
++                    break;
++                i_end += p_el->p_sample_size[i];
++            }
++        }
++        if( MP4_Seek( p_demux->s, i_pos ) != VLC_SUCCESS )
++            return NULL;
++        p_chunk = vlc_stream_Block( p_demux->s, i_end - i_pos );
++        if( !p_chunk )
++            return NULL;
++        if( p_chunk->i_buffer < i_size )
++        {
++            block_Release( p_chunk );
++            return NULL;
++        }
++        p_sys->dv.p_chunk = p_chunk;
++        p_sys->dv.i_chunk_pos = i_pos;
++        if( p_sys->dv.i_chunk_reads++ == 0 )
++            msg_Info( p_demux, "Dolby Vision dual track: the EL read a chunk at a time "
++                      "(%zu bytes)", p_chunk->i_buffer );
++    }
++
++    block_t *p_block = block_Alloc( i_size );
++    if( p_block )
++        memcpy( p_block->p_buffer,
++                p_chunk->p_buffer + (i_pos - p_sys->dv.i_chunk_pos), i_size );
++    return p_block;
++}
++
+ /* the EL sample with the base layer sample's DTS (or NULL) */
+ static block_t *DVReadEL( demux_t *p_demux, vlc_tick_t i_nzdts )
+ {
+@@ -848,9 +910,8 @@ static block_t *DVReadEL( demux_t *p_demux, vlc_tick_t i_nzdts )
+     uint32_t i_nb_samples = 0;
+     uint32_t i_size = MP4_TrackGetReadSize( p_el, &i_nb_samples );
+     block_t *p_block = NULL;
+-    if( i_size > 0 && i_nb_samples == 1 &&
+-        MP4_Seek( p_demux->s, MP4_TrackGetPos( p_el ) ) == VLC_SUCCESS )
+-        p_block = vlc_stream_Block( p_demux->s, i_size );
++    if( i_size > 0 && i_nb_samples == 1 )
++        p_block = DVChunkSample( p_demux, p_el, MP4_TrackGetPos( p_el ), i_size );
+     MP4_TrackNextSample( p_demux, p_el, 1 );
+     return p_block;
+ }
+@@ -2561,6 +2622,9 @@ static void Close ( vlc_object_t * p_this )
+ 
+     msg_Dbg( p_demux, "freeing all memory" );
+ 
++    if( p_sys->dv.p_chunk )
++        block_Release( p_sys->dv.p_chunk );
++
+     FragResetContext( p_sys );
+ 
+     MP4_BoxFree( p_sys->p_root );
+-- 
+2.47.3
+

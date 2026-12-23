@@ -1,0 +1,98 @@
+From ab76e6c65adfb686ac6897bdc699a45dba5312fe Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Mon, 14 Dec 2026 14:39:44 +0000
+Subject: [PATCH] mp4: a Dolby Vision dual track's EL chunk ahead of the stream
+ peeked, not seeked to
+
+The EL chunk after the base layer's chunk in the file was reached by a
+seek there and back. The stream's prefetch filter drops the data
+already read when its buffer is full: the seek back read the whole
+buffer again from a network share at each chunk - 600-800 Mbit/s for a
+~90 Mbit/s film (cinefuze#188, 1.9.3).
+
+An EL chunk up to 32 MiB ahead of the stream is now peeked: the stream
+is not moved, and the base layer's next samples are read from the same
+peek after it. One behind the stream is read as before.
+
+Message-Id: <20261214-mp4-dovi-el-peek@djnice>
+---
+ modules/demux/mp4/mp4.c | 42 ++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 39 insertions(+), 3 deletions(-)
+
+diff --git a/modules/demux/mp4/mp4.c b/modules/demux/mp4/mp4.c
+index b714ad4737..793ff3a3e3 100644
+--- a/modules/demux/mp4/mp4.c
++++ b/modules/demux/mp4/mp4.c
+@@ -121,6 +121,7 @@ struct demux_sys_t
+         block_t     *p_chunk;
+         uint64_t     i_chunk_pos;
+         unsigned     i_chunk_reads;
++        unsigned     i_chunk_peeks;
+     } dv;
+ 
+     /* */
+@@ -822,6 +823,9 @@ static void DVSetupDualTrack( demux_t *p_demux )
+ }
+ 
+ #define DV_CHUNK_MAX (16 * 1024 * 1024)
++/* how far ahead of the stream an EL chunk is peeked (the base layer's chunk
++ * before it in the file, ~3-6 MiB for a UHD film's half second) */
++#define DV_PEEK_MAX (32 * 1024 * 1024)
+ 
+ /* the EL sample of i_size bytes at i_pos, the sample its track is on: from
+  * the EL read at once, from that sample to its chunk's end (at most
+@@ -855,9 +859,38 @@ static block_t *DVChunkSample( demux_t *p_demux, mp4_track_t *p_el,
+                 i_end += p_el->p_sample_size[i];
+             }
+         }
+-        if( MP4_Seek( p_demux->s, i_pos ) != VLC_SUCCESS )
+-            return NULL;
+-        p_chunk = vlc_stream_Block( p_demux->s, i_end - i_pos );
++        /* the EL chunk ahead of the stream (after the base layer's chunk in
++         * the file): peeked, the stream not moved - the base layer's next
++         * samples are read from that same peek after it. A seek there and
++         * back went through the prefetch filter, which drops the data already
++         * read when its buffer is full: the seek back read the whole buffer
++         * again from a network share at each chunk (#188: 600-800 Mbit/s for
++         * a ~90 Mbit/s film) */
++        const uint64_t i_tell = vlc_stream_Tell( p_demux->s );
++        if( i_pos >= i_tell && i_end - i_tell <= DV_PEEK_MAX )
++        {
++            const uint8_t *p_peek;
++            const size_t i_skip = i_pos - i_tell;
++            const ssize_t i_got = vlc_stream_Peek( p_demux->s, &p_peek, i_end - i_tell );
++            if( i_got > 0 && (size_t)i_got >= i_skip + i_size )
++            {
++                const size_t i_len = (size_t)i_got - i_skip;
++                p_chunk = block_Alloc( i_len );
++                if( p_chunk )
++                {
++                    memcpy( p_chunk->p_buffer, p_peek + i_skip, i_len );
++                    if( p_sys->dv.i_chunk_peeks++ == 0 )
++                        msg_Info( p_demux, "Dolby Vision dual track: the EL chunk peeked "
++                                  "%zu bytes ahead (%zu bytes)", i_skip, i_len );
++                }
++            }
++        }
++        if( !p_chunk )
++        {
++            if( MP4_Seek( p_demux->s, i_pos ) != VLC_SUCCESS )
++                return NULL;
++            p_chunk = vlc_stream_Block( p_demux->s, i_end - i_pos );
++        }
+         if( !p_chunk )
+             return NULL;
+         if( p_chunk->i_buffer < i_size )
+@@ -870,6 +903,9 @@ static block_t *DVChunkSample( demux_t *p_demux, mp4_track_t *p_el,
+         if( p_sys->dv.i_chunk_reads++ == 0 )
+             msg_Info( p_demux, "Dolby Vision dual track: the EL read a chunk at a time "
+                       "(%zu bytes)", p_chunk->i_buffer );
++        else if( p_sys->dv.i_chunk_reads % 500 == 0 )
++            msg_Info( p_demux, "Dolby Vision dual track: %u EL chunks, %u of them peeked",
++                      p_sys->dv.i_chunk_reads, p_sys->dv.i_chunk_peeks );
+     }
+ 
+     block_t *p_block = block_Alloc( i_size );
+-- 
+2.47.3
+

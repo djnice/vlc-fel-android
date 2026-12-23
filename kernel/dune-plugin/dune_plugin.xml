@@ -30,6 +30,6 @@
     </uninstall>
   </global_actions>
   <type>plain</type>
-  <version>2026.12.06.1-0.2.24</version>
-  <version_index>14</version_index>
+  <version>2026.12.10.1-0.2.26</version>
+  <version_index>22</version_index>
 </dune_plugin>

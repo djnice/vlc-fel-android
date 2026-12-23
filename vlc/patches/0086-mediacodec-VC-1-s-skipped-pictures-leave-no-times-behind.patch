@@ -1,0 +1,93 @@
+From 5b36ae1fe62d0be4f4763ad0923b4cb733aa6437 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Wed, 16 Dec 2026 14:12:17 +0000
+Subject: [PATCH 86/86] mediacodec: VC-1's skipped pictures leave no times
+ behind
+
+---
+ modules/codec/omxil/mediacodec.c | 41 +++++++++++++++++++++++++++++++-
+ 1 file changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/modules/codec/omxil/mediacodec.c b/modules/codec/omxil/mediacodec.c
+index fdc72baa57..e67286787b 100644
+--- a/modules/codec/omxil/mediacodec.c
++++ b/modules/codec/omxil/mediacodec.c
+@@ -736,6 +736,7 @@ static char *DoviInfoDir(void);
+ static void MvcProbe(decoder_t *, const block_t *);
+ static void MvcHwSwitch(decoder_t *, bool);
+ static void Video_OnFlush(decoder_t *);
++static bool HasSkippedPictures(const decoder_t *);
+ static int Video_ProcessOutput(decoder_t *, mc_api_out *, picture_t **,
+                                block_t **);
+ static int DecodeBlock(decoder_t *, block_t *);
+@@ -746,6 +747,7 @@ static int Audio_ProcessOutput(decoder_t *, mc_api_out *, picture_t **,
+                                block_t **);
+ 
+ static void DecodeFlushLocked(decoder_t *);
++static void DropSkippedTimes(decoder_t *, int64_t);
+ static void DecodeFlush(decoder_t *);
+ static void StopMediaCodec(decoder_t *);
+ static void *OutThread(void *);
+@@ -1425,7 +1427,9 @@ static int OpenDecoder(vlc_object_t *p_this, pf_MediaCodecApi_init pf_init)
+         p_sys->pf_on_flush = Video_OnFlush;
+         p_sys->pf_process_output = Video_ProcessOutput;
+ 
+-        p_sys->video.timestamp_fifo = timestamp_FifoNew(32);
++        /* (VC-1: Amlogic's decoder holds 24-28 pictures: room for a few more,
++         * a full fifo overwrites the oldest time) */
++        p_sys->video.timestamp_fifo = timestamp_FifoNew(HasSkippedPictures(p_dec) ? 64 : 32);
+         p_sys->video.i_field_prev_ts = VLC_TICK_INVALID;
+         p_sys->video.b_field_second = false;
+         if (!p_sys->video.timestamp_fifo)
+@@ -1758,6 +1762,8 @@ static int Video_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
+             msg_Info(p_dec, "the decoder gives the fields as pictures: the second one's time is the first's + %"PRId64" us",
+                      i_field_d);
+         }
++        if (!b_second_field && HasSkippedPictures(p_dec))
++            DropSkippedTimes(p_dec, p_out->buf.i_ts);
+         int64_t forced_ts = b_second_field ? VLC_TICK_INVALID
+                           : timestamp_FifoGet(p_sys->video.timestamp_fifo);
+ 
+@@ -2554,6 +2560,39 @@ reload:
+     return VLCDEC_RELOAD;
+ }
+ 
++/* VC-1 / WMV9 streams have skipped pictures (a few bytes: "as the one before"),
++ * which Amlogic's decoders do not give out */
++static bool HasSkippedPictures(const decoder_t *p_dec)
++{
++    return p_dec->fmt_in.i_codec == VLC_CODEC_VC1
++        || p_dec->fmt_in.i_codec == VLC_CODEC_WMV3;
++}
++
++/* The skipped pictures' times out of the fifo: the decoder gives the picture of
++ * the time i_ts now (a decode time, one for each coded picture). At most one
++ * older time is still of use: the picture's own slot, when it is a B picture
++ * (no B picture is a reference in these codecs). The other older ones are of
++ * skipped pictures. They stayed in the fifo, and each picture after them was
++ * dated that much too early, up to the fifo's size, where a new time overwrote
++ * the oldest one: pictures "too late" and dropped, and a picture time lost at
++ * each change of the B pictures' pattern (Semi-Pro, 1080p23.976: 90 skipped
++ * pictures in its first 21 s) */
++static void DropSkippedTimes(decoder_t *p_dec, int64_t i_ts)
++{
++    timestamp_fifo_t *p_fifo = p_dec->p_sys->video.timestamp_fifo;
++    uint32_t i_older = 0;
++
++    while (i_older < p_fifo->size
++        && p_fifo->buffer[(p_fifo->begin + i_older) % p_fifo->capacity] != i_ts)
++        i_older++;
++    /* (not there: a reference picture given after its time was taken by the B
++     * picture before it, or a wrong time of the decoder's) */
++    if (i_older >= p_fifo->size)
++        return;
++    for (; i_older > 1; i_older--)
++        timestamp_FifoGet(p_fifo);
++}
++
+ static int Video_OnNewBlock(decoder_t *p_dec, block_t **pp_block)
+ {
+     decoder_sys_t *p_sys = p_dec->p_sys;
+-- 
+2.47.3
+
