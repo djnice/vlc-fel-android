@@ -1,8 +1,8 @@
-From 884ca6072c6acb711ea6d19ff6b9762f10cbd072 Mon Sep 17 00:00:00 2001
+From edc8344cc2dad02f044fd496e803b58c84d8adf6 Mon Sep 17 00:00:00 2001
 From: djnice <djnice@freemail.hu>
 Date: Thu, 10 Dec 2026 12:52:58 +0000
-Subject: [PATCH] mediacodec: Dolby Vision FEL, a flush restarts the decoder
- where libdvfelplay asks for it
+Subject: [PATCH 83/89] mediacodec: Dolby Vision FEL, a flush restarts the
+ decoder where libdvfelplay asks for it
 
 The Zidoo firmwares' FEL kernel module (aml_dvfel, Z9X 8K) binds its
 session to the Dolby Vision decoder that starts after the session was
@@ -22,7 +22,7 @@ Message-Id: <20261210-mediacodec-dovi-restart-on-flush@djnice>
  1 file changed, 31 insertions(+), 1 deletion(-)
 
 diff --git a/modules/codec/omxil/mediacodec.c b/modules/codec/omxil/mediacodec.c
-index 2a3a857b4a..608cd0a23b 100644
+index 0bddf88cab..c2fc382036 100644
 --- a/modules/codec/omxil/mediacodec.c
 +++ b/modules/codec/omxil/mediacodec.c
 @@ -105,6 +105,7 @@ static struct
@@ -41,7 +41,7 @@ index 2a3a857b4a..608cd0a23b 100644
          dvfp_api.loaded = true;
      }
  #undef DVFP_SYM
-@@ -2046,6 +2048,21 @@ static int Audio_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
+@@ -2110,6 +2112,21 @@ static int Audio_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
      }
  }
  
@@ -63,7 +63,7 @@ index 2a3a857b4a..608cd0a23b 100644
  static void DecodeFlushLocked(decoder_t *p_dec)
  {
      decoder_sys_t *p_sys = p_dec->p_sys;
-@@ -2069,7 +2086,14 @@ static void DecodeFlushLocked(decoder_t *p_dec)
+@@ -2133,7 +2150,14 @@ static void DecodeFlushLocked(decoder_t *p_dec)
          AbortDecoderLocked(p_dec);
          return;
      }
@@ -79,7 +79,7 @@ index 2a3a857b4a..608cd0a23b 100644
          dvfp_api.flush(p_sys->video.p_dvfp);
      if (p_dec->fmt_in.i_cat == VIDEO_ES && p_sys->video.p_mvc)
          mvc_api.flush(p_sys->video.p_mvc);
-@@ -2452,7 +2476,13 @@ static int DecodeBlock(decoder_t *p_dec, block_t *p_in_block)
+@@ -2516,7 +2540,13 @@ static int DecodeBlock(decoder_t *p_dec, block_t *p_in_block)
  
          if (b_restart)
          {

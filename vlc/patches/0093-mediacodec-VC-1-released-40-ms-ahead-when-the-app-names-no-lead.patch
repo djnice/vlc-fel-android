@@ -1,0 +1,43 @@
+From 1f340e7ea2a8f17ef96cc2eea9c5a6ecfea166c9 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Sun, 20 Dec 2026 20:23:33 +0000
+Subject: [PATCH 88/89] mediacodec: VC-1 released 40 ms ahead when the app
+ names no lead
+
+VC-1 / WMV9 pictures went 140 ms ahead of their time (DoviReleaseAhead, up
+to 30 fps) unless the app gave mediacodec-release-lead, which it does only
+for a file it probed. Amlogic's VC-1 decoder has 8 output buffers: held that
+far ahead it ran out of them whenever the display's vsync work took longer.
+A 1080p23.976 VC-1 MKV on an S928X lost up to 80 pictures in a minute at
+140 ms in some runs, none at 40 ms in any. An add-on's stream (no probe)
+got 140 ms. VC-1 / WMV3 now gets DOVI_RELEASE_AHEAD_FAST; the app's own
+lead still comes first (25 ms for 1080i29.97 on Codec2).
+
+Message-Id: <20261220-mediacodec-vc1-lead@djnice>
+---
+ modules/codec/omxil/mediacodec.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/modules/codec/omxil/mediacodec.c b/modules/codec/omxil/mediacodec.c
+index bca7c2b834..ff9b3ab463 100644
+--- a/modules/codec/omxil/mediacodec.c
++++ b/modules/codec/omxil/mediacodec.c
+@@ -149,6 +149,15 @@ static vlc_tick_t DoviReleaseAhead(const decoder_t *p_dec, bool b_mvc)
+ {
+     if (b_mvc)
+         return DOVI_RELEASE_AHEAD;
++    /* VC-1 / WMV9 (Amlogic's decoder: 8 output buffers): a picture ahead, as the
++     * app asks for a VC-1 file it probed (mediacodec-release-lead 40). Held
++     * 140 ms ahead (up to 30 fps) the decoder ran out of buffers whenever the
++     * display's vsync work took longer - a 1080p23.976 VC-1 film lost 11-80
++     * pictures a minute on an S928X with a kernel module's vsync handler
++     * loaded beside the display's, 0 at 40 ms; an add-on's stream is not
++     * probed, the app names no lead for it */
++    if (p_dec->fmt_in.i_codec == VLC_CODEC_VC1 || p_dec->fmt_in.i_codec == VLC_CODEC_WMV3)
++        return DOVI_RELEASE_AHEAD_FAST;
+     const video_format_t *fmt = &p_dec->fmt_out.video;
+     if (fmt->i_frame_rate == 0 || fmt->i_frame_rate_base == 0)
+         fmt = &p_dec->fmt_in.video;
+-- 
+2.47.3
+

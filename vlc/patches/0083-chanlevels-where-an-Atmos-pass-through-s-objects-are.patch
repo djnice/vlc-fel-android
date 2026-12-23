@@ -1,0 +1,707 @@
+From 6561a2b6ee24852ce5f9bf23c576089319647938 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Tue, 15 Dec 2026 11:51:47 +0000
+Subject: [PATCH 78/89] chanlevels: where an Atmos pass-through's objects are
+
+The player's speaker panel showed how many objects an Atmos track has,
+not where they are. Their positions come with each frame (about every 32
+ms) as object audio metadata (OAMD, ETSI TS 103 420): an E-AC-3 frame
+has it in its EMDF container, a TrueHD access unit in the extra data
+after its substreams. chanlevels reads it from the frames it decodes for
+the levels, and writes the objects' places with the time they are there
+at to a second ring in the app's file, after the levels' one (its place,
+size and count in the header's words that were reserved: an app that
+does not know it reads the levels as before).
+
+Nothing is decoded for it and how loud an object is stays unknown. A
+metadata element that does not end where it says it does is dropped.
+
+Checked on a host: an E-AC-3 JOC film's 9409 frames all with positions,
+the same film's E-AC-3 without Atmos none; TrueHD Atmos one in 32 ms.
+
+Message-Id: <20261215-audio-filter-chanlevels-objects@djnice>
+---
+ modules/audio_filter/Makefile.am        |   2 +-
+ modules/audio_filter/chanlevels.c       | 101 +++++-
+ modules/audio_filter/chanlevels_atmos.h | 455 ++++++++++++++++++++++++
+ 3 files changed, 556 insertions(+), 2 deletions(-)
+ create mode 100755 modules/audio_filter/chanlevels_atmos.h
+
+diff --git a/modules/audio_filter/Makefile.am b/modules/audio_filter/Makefile.am
+index 88284eaafd..592c8d4624 100644
+--- a/modules/audio_filter/Makefile.am
++++ b/modules/audio_filter/Makefile.am
+@@ -1,6 +1,6 @@
+ audio_filterdir = $(pluginsdir)/audio_filter
+ 
+-libchanlevels_plugin_la_SOURCES = audio_filter/chanlevels.c
++libchanlevels_plugin_la_SOURCES = audio_filter/chanlevels.c audio_filter/chanlevels_atmos.h
+ libchanlevels_plugin_la_CFLAGS = $(AM_CFLAGS)
+ libchanlevels_plugin_la_LIBADD = $(LIBM)
+ if HAVE_AVCODEC
+diff --git a/modules/audio_filter/chanlevels.c b/modules/audio_filter/chanlevels.c
+index c882187b00..98908e2a2e 100755
+--- a/modules/audio_filter/chanlevels.c
++++ b/modules/audio_filter/chanlevels.c
+@@ -37,6 +37,10 @@
+  * two, as far ahead as the output is fed), so that an opened panel starts
+  * with what is heard. An Atmos / DTS:X track's levels are those of its
+  * channel presentation (7.1 at most: the objects are mixed into it).
++ *
++ * An Atmos pass-through (TrueHD, E-AC-3 JOC) has its objects' positions too,
++ * from the frames' metadata (chanlevels_atmos.h): a second ring after the
++ * levels' one. Their own loudness is not known: they are not decoded.
+  */
+ 
+ #ifdef HAVE_CONFIG_H
+@@ -47,6 +51,7 @@
+ #include <math.h>
+ #include <fcntl.h>
+ #include <stdatomic.h>
++#include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -68,11 +73,16 @@
+ # include <vlc_avcodec.h>
+ #endif
+ 
++#include "chanlevels_atmos.h"
++
+ #define CL_MAGIC   0x31564C43u /* "CLV1" */
+ #ifndef CL_ENTRIES
+ # define CL_ENTRIES 128        /* 3.2 s: more than the output's buffer */
+ #endif
+ #define CL_WINDOW_MS 25
++#ifndef CL_PLACES
++# define CL_PLACES 128         /* one a frame of 1536 samples: 4 s */
++#endif
+ 
+ /* a pass-through's frames kept this long after they were heard */
+ #define CL_KEEP     VLC_TICK_FROM_MS(300)
+@@ -90,6 +100,15 @@ struct cl_entry
+     float   rms[AOUT_CHAN_MAX];
+ };
+ 
++/* where the objects are from [date] on (until then on their way from the last entry's place) */
++struct cl_places
++{
++    int64_t  date;                 /* as an entry's; 0: none */
++    uint32_t objects;
++    uint32_t reserved;
++    struct at_object o[AT_OBJECTS];
++};
++
+ struct cl_map
+ {
+     uint32_t magic;
+@@ -102,8 +121,13 @@ struct cl_map
+     uint32_t entries;
+     uint32_t entry_size;
+     uint32_t owner;                /* the filter that wrote last */
+-    uint32_t reserved[6];
++    _Atomic uint32_t place_seq;    /* the objects' ring, as seq; 0: no objects */
++    uint32_t place_offset;         /* where it is, from the header's start */
++    uint32_t places;
++    uint32_t place_size;
++    uint32_t reserved[2];
+     struct cl_entry e[CL_ENTRIES];
++    struct cl_places o[CL_PLACES];
+ };
+ 
+ /* interleaved samples: p its first one, step the distance of the next; planar: step 1 */
+@@ -137,6 +161,9 @@ struct filter_sys_t
+     /* the ring, and whether the app's is kept the same */
+     struct cl_entry ring[CL_ENTRIES];
+     uint32_t seq;
++    struct cl_places places[CL_PLACES];
++    uint32_t place_seq;
++    vlc_tick_t placed;             /* the last one's date */
+     bool shown;
+ 
+ #ifdef CHANLEVELS_AVCODEC
+@@ -159,6 +186,8 @@ struct filter_sys_t
+     AVPacket *pkt;
+     AVFrame *frame;
+     bool resync;                   /* (TrueHD: from a major sync on) */
++    struct at_truehd truehd;
++    struct at_frame atmos;
+     int64_t cpu_ns;
+     vlc_tick_t decoded;
+ #endif
+@@ -235,6 +264,8 @@ static void Show(filter_sys_t *sys, bool on)
+     map->mask = 0; /* (a reader meanwhile: no channels) */
+     atomic_thread_fence(memory_order_release);
+     memcpy(map->e, sys->ring, sizeof(sys->ring));
++    memcpy(map->o, sys->places, sizeof(sys->places));
++    atomic_store_explicit(&map->place_seq, sys->place_seq, memory_order_release);
+     map->owner = sys->id;
+     map->channels = sys->channels;
+     map->rate = sys->rate;
+@@ -270,6 +301,14 @@ static void Forget(filter_sys_t *sys)
+             if (sys->shown)
+                 sys->map->e[i].date = 0;
+         }
++    for (unsigned i = 0; i < CL_PLACES; i++)
++        if (sys->places[i].date > now)
++        {
++            sys->places[i].date = 0;
++            if (sys->shown)
++                sys->map->o[i].date = 0;
++        }
++    sys->placed = VLC_TICK_INVALID;
+     Reset(sys);
+ }
+ 
+@@ -292,6 +331,59 @@ static void Store(filter_sys_t *sys)
+     Reset(sys);
+ }
+ 
++#ifdef CHANLEVELS_AVCODEC
++/* an Atmos frame's objects, its first sample heard at [date] */
++static void StorePlaces(filter_sys_t *sys, const struct at_frame *f,
++                        unsigned rate, vlc_tick_t date)
++{
++    for (unsigned b = 0; b < f->blocks; b++)
++    {
++        vlc_tick_t at = date + SamplesTime(f->b[b].start + f->b[b].ramp, rate);
++        /* (a ring of 4 s: not more than one in 20 ms, but a frame's last one) */
++        if (b + 1 < f->blocks && sys->placed != VLC_TICK_INVALID
++         && at < sys->placed + VLC_TICK_FROM_MS(20))
++            continue;
++        struct cl_places *o = &sys->places[sys->place_seq % CL_PLACES];
++        o->date = sys->placed = at;
++        o->objects = f->objects;
++        memcpy(o->o, f->b[b].o, sizeof(o->o));
++        if (sys->shown)
++            sys->map->o[sys->place_seq % CL_PLACES] = *o;
++        sys->place_seq++;
++        if (sys->shown)
++            atomic_store_explicit(&sys->map->place_seq, sys->place_seq,
++                                  memory_order_release);
++    }
++}
++
++/* the block's access unit(s): an E-AC-3 one, TrueHD's of 1/1200 s each */
++static void FindPlaces(filter_sys_t *sys, const block_t *b, unsigned rate)
++{
++    const uint8_t *p = b->p_buffer;
++    if (rate == 0)
++        return;
++    if (sys->ctx->codec_id == AV_CODEC_ID_EAC3)
++    {
++        if (at_eac3(p, b->i_buffer, &sys->atmos))
++            StorePlaces(sys, &sys->atmos, rate, b->i_pts);
++    }
++    else if (sys->ctx->codec_id == AV_CODEC_ID_TRUEHD)
++    {
++        vlc_tick_t date = b->i_pts;
++        for (size_t at = 0, size; at + 8 < b->i_buffer; at += size)
++        {
++            size = ((p[at] & 0x0f) << 8 | p[at + 1]) * 2;
++            if (size < 8 || size > b->i_buffer - at)
++                break;
++            if (at_truehd(&sys->truehd, p + at, size, &sys->atmos))
++                StorePlaces(sys, &sys->atmos, rate, date);
++            date += SamplesTime(rate % 48000 == 0 ? rate / 1200 : rate * 2 / 2205,
++                                rate);
++        }
++    }
++}
++#endif
++
+ /* [n] samples of a channel from [from] into the entry's peak and sum; scale: to -1..1 */
+ #define SUM(type, scale) do { \
+     const type *p = (const type *)in[c].p + (size_t)from * in[c].step; \
+@@ -508,6 +600,7 @@ static void Decode(filter_t *filter, const block_t *b)
+             return;
+         sys->resync = false;
+     }
++    FindPlaces(sys, b, sys->ctx->sample_rate);
+     if (av_new_packet(sys->pkt, b->i_buffer) < 0)
+         return;
+     memcpy(sys->pkt->data, b->p_buffer, b->i_buffer);
+@@ -604,6 +697,7 @@ static void *Thread(void *data)
+             if (sys->ctx != NULL)
+                 avcodec_flush_buffers(sys->ctx);
+             sys->resync = true;
++            sys->truehd.substreams = 0;
+             if (flush)
+                 Forget(sys);
+         }
+@@ -774,6 +868,11 @@ static int Open(vlc_object_t *obj)
+     map->window_ms = CL_WINDOW_MS;
+     map->entries = CL_ENTRIES;
+     map->entry_size = sizeof(struct cl_entry);
++    atomic_store_explicit(&map->place_seq, 0, memory_order_release);
++    map->place_offset = offsetof(struct cl_map, o);
++    map->places = CL_PLACES;
++    map->place_size = sizeof(struct cl_places);
++    sys->placed = VLC_TICK_INVALID;
+     Reset(sys);
+     filter->p_sys = sys;
+ 
+diff --git a/modules/audio_filter/chanlevels_atmos.h b/modules/audio_filter/chanlevels_atmos.h
+new file mode 100755
+index 0000000000..1d4695c9a4
+--- /dev/null
++++ b/modules/audio_filter/chanlevels_atmos.h
+@@ -0,0 +1,455 @@
++/*****************************************************************************
++ * chanlevels_atmos.h: where an Atmos track's objects are, for the speaker panel
++ *****************************************************************************
++ * Copyright (C) 2026 djnice
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License as published by
++ * the Free Software Foundation; either version 2.1 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program; if not, write to the Free Software Foundation,
++ * Inc., 51 Franklin Street, Fifth Floor, Boston MA 02110-1301, USA.
++ *****************************************************************************/
++
++/*
++ * The object audio metadata (OAMD, ETSI TS 103 420) of a frame: read only, no
++ * sound is decoded for it. It comes in an EMDF container (ETSI TS 102 366
++ * annex H): in an E-AC-3 frame after a sync word at any bit of it, in a TrueHD
++ * access unit after the substreams (the extra data, without the sync word).
++ * The positions are the metadata's own: x 0 left .. 1 right, y 0 front .. 1
++ * back, z -1 floor .. 0 ear level .. 1 ceiling.
++ */
++
++#define AT_OBJECTS 24       /* (consumer tracks have 16 at most) */
++#define AT_BLOCKS  8
++#define AT_SILENT  (-128)   /* gain: minus infinity, or not active */
++
++struct at_object
++{
++    int16_t x, y, z;        /* thousandths */
++    int8_t  gain;           /* dB, AT_SILENT */
++    uint8_t size;           /* 0..31: a point .. the whole room */
++};
++
++struct at_block
++{
++    unsigned start;         /* samples from the frame's first one */
++    unsigned ramp;          /* samples until the objects are there */
++    struct at_object o[AT_OBJECTS];
++};
++
++struct at_frame
++{
++    unsigned objects;       /* the dynamic ones (the bed's are not here) */
++    unsigned blocks;
++    struct at_block b[AT_BLOCKS];
++};
++
++/* Reads past the end give zeros and set bad */
++struct at_bits
++{
++    const uint8_t *p;
++    size_t pos, end;        /* bits */
++    bool bad;
++};
++
++static uint32_t at_get(struct at_bits *r, unsigned n)
++{
++    uint32_t v = 0;
++    if (n > r->end - r->pos)
++    {
++        r->bad = true;
++        r->pos = r->end;
++        return 0;
++    }
++    while (n > 0)
++    {
++        const unsigned left = 8 - (r->pos & 7);
++        const unsigned k = n < left ? n : left;
++        v = v << k | ((r->p[r->pos >> 3] >> (left - k)) & ((1u << k) - 1));
++        r->pos += k;
++        n -= k;
++    }
++    return v;
++}
++
++static void at_skip(struct at_bits *r, size_t n)
++{
++    if (n > r->end - r->pos)
++    {
++        r->bad = true;
++        n = r->end - r->pos;
++    }
++    r->pos += n;
++}
++
++/* variable_bits(n), at most [groups] of them */
++static uint32_t at_variable(struct at_bits *r, unsigned n, unsigned groups)
++{
++    uint32_t v = at_get(r, n);
++    while (at_get(r, 1) && !r->bad)
++    {
++        if (--groups == 0 || v > 1u << 20)
++        {
++            r->bad = true;
++            break;
++        }
++        v = ((v + 1) << n) + at_get(r, n);
++    }
++    return v;
++}
++
++static unsigned at_popcount(uint32_t v)
++{
++    unsigned n = 0;
++    for (; v != 0; v &= v - 1)
++        n++;
++    return n;
++}
++
++/* program_assignment: the objects of the bed (or an ISF), the first ones of [count] */
++static unsigned at_program(struct at_bits *r, unsigned count)
++{
++    /* a standard assignment's bits: their channels */
++    static const uint8_t std_channels[10] = { 2, 1, 1, 2, 2, 2, 2, 2, 2, 1 };
++    static const uint8_t isf_objects[8] = { 4, 8, 10, 14, 15, 30, 0, 0 };
++    unsigned fixed = 0;
++
++    if (at_get(r, 1)) /* b_dyn_object_only_program */
++        return at_get(r, 1); /* b_lfe_present */
++
++    const unsigned content = at_get(r, 4);
++    if (content & 1)
++    {
++        at_skip(r, 1); /* b_bed_object_chan_distribute */
++        unsigned beds = at_get(r, 1) ? at_get(r, 3) + 2 : 1;
++        while (beds-- > 0)
++        {
++            if (at_get(r, 1)) /* b_lfe_only */
++                fixed++;
++            else if (at_get(r, 1)) /* b_standard_chan_assign */
++            {
++                const uint32_t mask = at_get(r, 10);
++                for (unsigned i = 0; i < 10; i++)
++                    if (mask >> i & 1)
++                        fixed += std_channels[i];
++            }
++            else
++                fixed += at_popcount(at_get(r, 17));
++        }
++    }
++    if (content & 2)
++        fixed += isf_objects[at_get(r, 3)];
++    if (content & 4)
++    {
++        unsigned n = at_get(r, 5);
++        if (n == 31)
++            n += at_get(r, 7);
++        if (fixed + n + 1 != count)
++            r->bad = true;
++    }
++    else if (fixed != count)
++        r->bad = true;
++    if (content & 8)
++        at_skip(r, (at_get(r, 4) + 1) * 8);
++    return fixed;
++}
++
++static int at_clamp(int v, int from, int to)
++{
++    return v < from ? from : v > to ? to : v;
++}
++
++static int at_signed3(struct at_bits *r)
++{
++    const int v = at_get(r, 3);
++    return v & 4 ? v - 8 : v;
++}
++
++/* an object's properties as they are coded: the next block's may be left out or be differences of them */
++struct at_state
++{
++    int x, y, z;            /* 0..62, 0..62, -15..15 */
++    int gain;
++    int size;
++};
++
++/* object_element: the objects [fixed, count) into [f] */
++static void at_object_element(struct at_bits *r, unsigned count, unsigned fixed,
++                              unsigned evo_offset, struct at_frame *f)
++{
++    static const uint8_t offsets[4] = { 8, 16, 18, 24 };
++    static const uint16_t ramps[16] = {
++        32, 64, 128, 256, 320, 480, 1000, 1001,
++        1024, 1600, 1601, 1602, 1920, 2000, 2002, 2048,
++    };
++    int above[AT_BLOCKS];   /* the previous object's gains */
++    unsigned offset = evo_offset;
++
++    switch (at_get(r, 2)) /* sample_offset_code */
++    {
++        case 1: offset += offsets[at_get(r, 2)]; break;
++        case 2: offset += at_get(r, 5); break;
++        case 3: r->bad = true; return;
++    }
++    const unsigned blocks = at_get(r, 3) + 1;
++    for (unsigned b = 0; b < blocks; b++)
++    {
++        f->b[b].start = offset + 32 * at_get(r, 6);
++        switch (at_get(r, 2)) /* ramp_duration_code */
++        {
++            case 0: f->b[b].ramp = 0; break;
++            case 1: f->b[b].ramp = 512; break;
++            case 2: f->b[b].ramp = 1536; break;
++            case 3: f->b[b].ramp = at_get(r, 1) ? ramps[at_get(r, 4)] : at_get(r, 11); break;
++        }
++        above[b] = 0;
++    }
++    if (!at_get(r, 1))
++        at_skip(r, 5);
++
++    for (unsigned i = 0; i < count && !r->bad; i++)
++    {
++        struct at_state s = { 31, 31, 0, AT_SILENT, 0 };
++        for (unsigned b = 0; b < blocks; b++)
++        {
++            const bool active = !at_get(r, 1);
++            unsigned info = !active ? 0 : b == 0 ? 1 : at_get(r, 2);
++            if (info == 0)
++                s.gain = AT_SILENT;
++            else if (info != 2)
++            {
++                const unsigned what = info == 1 ? 3 : at_get(r, 2);
++                if (what & 2)
++                    switch (at_get(r, 2)) /* object_gain_idx */
++                    {
++                        case 0: s.gain = 0; break;
++                        case 1: s.gain = AT_SILENT; break;
++                        case 2:
++                        {
++                            const int v = at_get(r, 6);
++                            s.gain = v <= 14 ? 15 - v : 14 - v;
++                            break;
++                        }
++                        case 3: s.gain = above[b]; break;
++                    }
++                if ((what & 1) && !at_get(r, 1)) /* b_default_object_priority */
++                    at_skip(r, 5);
++            }
++            above[b] = s.gain;
++
++            info = !active || i < fixed ? 0 : b == 0 ? 1 : at_get(r, 2);
++            if (info == 0)
++            {
++                s.x = s.y = 31;
++                s.z = s.size = 0;
++            }
++            else if (info != 2)
++            {
++                const unsigned what = info == 1 ? 15 : at_get(r, 4);
++                if (what & 1)
++                {
++                    if (b > 0 && at_get(r, 1)) /* b_differential_position_specified */
++                    {
++                        s.x = at_clamp(s.x + at_signed3(r), 0, 62);
++                        s.y = at_clamp(s.y + at_signed3(r), 0, 62);
++                        s.z = at_clamp(s.z + at_signed3(r), -15, 15);
++                    }
++                    else
++                    {
++                        s.x = at_clamp(at_get(r, 6), 0, 62);
++                        s.y = at_clamp(at_get(r, 6), 0, 62);
++                        const bool up = at_get(r, 1);
++                        s.z = at_get(r, 4);
++                        if (!up)
++                            s.z = -s.z;
++                    }
++                    /* a distance outside the room: drawn at its wall */
++                    if (at_get(r, 1) && !at_get(r, 1))
++                        at_skip(r, 4);
++                }
++                if (what & 2) /* zone_constraints_idx, b_enable_elevation */
++                    at_skip(r, 4);
++                if (what & 4)
++                    switch (at_get(r, 2)) /* object_size_idx */
++                    {
++                        case 0: s.size = 0; break;
++                        case 1: s.size = at_get(r, 5); break;
++                        case 2: s.size = at_get(r, 5); at_skip(r, 10); break;
++                        case 3: r->bad = true; break;
++                    }
++                if ((what & 8) && at_get(r, 1)) /* b_object_use_screen_ref */
++                    at_skip(r, 3 + 2);
++                at_skip(r, 1); /* b_object_snap */
++            }
++            if (at_get(r, 1)) /* b_additional_table_data_exists */
++                at_skip(r, (at_get(r, 4) + 1) * 8);
++
++            if (i >= fixed && i - fixed < AT_OBJECTS)
++                f->b[b].o[i - fixed] = (struct at_object) {
++                    .x = s.x * 1000 / 62, .y = s.y * 1000 / 62, .z = s.z * 1000 / 15,
++                    .gain = s.gain, .size = s.size,
++                };
++        }
++    }
++    f->blocks = blocks;
++    f->objects = count - fixed < AT_OBJECTS ? count - fixed : AT_OBJECTS;
++}
++
++/* object_audio_metadata_payload of [end - pos] bits; false: no object positions in it */
++static bool at_oamd(struct at_bits *r, unsigned evo_offset, struct at_frame *f)
++{
++    if (at_get(r, 2) != 0) /* oa_md_version: the syntax below is 0's */
++        return false;
++    unsigned count = at_get(r, 5) + 1;
++    if (count == 32)
++        count += at_get(r, 7);
++    const unsigned fixed = at_program(r, count);
++    const bool alternate = at_get(r, 1);
++    unsigned elements = at_get(r, 4);
++    if (elements == 15)
++        elements += at_get(r, 5);
++    if (r->bad || fixed >= count)
++        return false;
++
++    while (elements-- > 0 && !r->bad)
++    {
++        const unsigned id = at_get(r, 4);
++        const size_t size = ((size_t)at_variable(r, 4, 4) + 1) * 8;
++        if (r->bad || size > r->end - r->pos)
++            return false;
++        struct at_bits e = { r->p, r->pos, r->pos + size, false };
++        at_skip(r, size);
++        if (id != 1)
++            continue;
++        if (alternate)
++            at_skip(&e, 4);
++        at_skip(&e, 1); /* b_discard_unknown_element */
++        at_object_element(&e, count, fixed, evo_offset, f);
++        /* what is left is its last byte's padding: anything else was not read right */
++        return !e.bad && e.end - e.pos < 8 && at_get(&e, e.end - e.pos) == 0;
++    }
++    return false;
++}
++
++/* an EMDF container from its version on; true: an OAMD read into [f] */
++static bool at_emdf(struct at_bits *r, struct at_frame *f)
++{
++    if (at_get(r, 2) != 0) /* emdf_version */
++        return false;
++    if (at_get(r, 3) == 7) /* key_id */
++        at_variable(r, 3, 10);
++    for (unsigned k = 0; k < 16 && !r->bad; k++)
++    {
++        unsigned id = at_get(r, 5);
++        if (id == 31)
++            id += at_variable(r, 5, 4);
++        if (id == 0)
++            break;
++        /* emdf_payload_config */
++        unsigned offset = 0;
++        const bool has_offset = at_get(r, 1);
++        if (has_offset)
++            offset = at_variable(r, 11, 2);
++        if (at_get(r, 1)) /* duration */
++            at_variable(r, 11, 2);
++        if (at_get(r, 1)) /* groupid */
++            at_variable(r, 2, 16);
++        if (at_get(r, 1)) /* codecdata */
++            at_skip(r, 8);
++        if (!at_get(r, 1)) /* discard_unknown_payload */
++        {
++            bool aligned = false;
++            if (!has_offset && (aligned = at_get(r, 1)))
++                at_skip(r, 2);
++            if (has_offset || aligned)
++                at_skip(r, 5 + 2);
++        }
++        const size_t size = (size_t)at_variable(r, 8, 4) * 8;
++        if (r->bad || size > r->end - r->pos)
++            return false;
++        struct at_bits p = { r->p, r->pos, r->pos + size, false };
++        at_skip(r, size);
++        if (id == 11)
++            return offset < 4096 && at_oamd(&p, offset, f);
++    }
++    return false;
++}
++
++/* an E-AC-3 access unit's (its independent and dependent frames) */
++static bool at_eac3(const uint8_t *p, size_t size, struct at_frame *f)
++{
++    if (size < 8)
++        return false;
++    uint32_t w = p[0];
++    for (size_t i = 1; i + 1 < size; i++)
++    {
++        /* the sync word 0x5838 from each bit of byte i - 1 */
++        w = (w << 8 | p[i]) & 0xffff;
++        const uint32_t three = w << 8 | p[i + 1];
++        for (unsigned k = 0; k < 8; k++)
++        {
++            if ((three >> (8 - k) & 0xffff) != 0x5838)
++                continue;
++            struct at_bits r = { p, (i - 1) * 8 + k + 16, size * 8, false };
++            const size_t length = (size_t)at_get(&r, 16) * 8;
++            if (r.bad || length < 16 || length > r.end - r.pos)
++                continue;
++            r.end = r.pos + length;
++            if (at_emdf(&r, f))
++                return true;
++        }
++    }
++    return false;
++}
++
++/* what the last major sync said of a TrueHD stream */
++struct at_truehd
++{
++    unsigned substreams;    /* 0: none seen */
++    bool evo;               /* an EMDF container in the extra data */
++};
++
++/* a TrueHD access unit of [size] bytes */
++static bool at_truehd(struct at_truehd *t, const uint8_t *p, size_t size,
++                      struct at_frame *f)
++{
++    size_t at = 4;
++    if (size >= 4 + 30 && p[4] == 0xf8 && p[5] == 0x72 && p[6] == 0x6f && p[7] == 0xba)
++    {
++        const uint8_t *s = p + 4;
++        t->evo = s[10] & 0x10;
++        t->substreams = s[16] >> 4;
++        at += 28;
++        if (s[25] & 1)
++            at += 2 + (s[26] >> 4) * 2;
++    }
++    if (t->substreams == 0 || !t->evo)
++        return false;
++
++    size_t end = 0;
++    for (unsigned i = 0; i < t->substreams; i++)
++    {
++        if (at + 4 > size)
++            return false;
++        end = ((p[at] & 0x0f) << 8 | p[at + 1]) * 2;
++        at += p[at] & 0x80 ? 4 : 2;
++    }
++    at += end;
++    /* extra data: parity 4, words 12, reserved 4, the container's bytes 12 */
++    if (at + 4 > size)
++        return false;
++    const size_t words = ((p[at] & 0x0f) << 8 | p[at + 1]) * 2;
++    const size_t bytes = (p[at + 2] & 0x0f) << 8 | p[at + 3];
++    if (words < 4 || at + 2 + words > size || bytes == 0 || bytes + 3 > words)
++        return false;
++    struct at_bits r = { p + at + 4, 0, bytes * 8, false };
++    return at_emdf(&r, f);
++}
+-- 
+2.47.3
+

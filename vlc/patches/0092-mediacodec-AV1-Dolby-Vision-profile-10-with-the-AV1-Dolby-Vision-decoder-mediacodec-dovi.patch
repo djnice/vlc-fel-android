@@ -1,0 +1,99 @@
+From d45e9bc07666bf7bc051450828dda81d65bf5d09 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Sat, 12 Dec 2026 18:38:42 +0000
+Subject: [PATCH 87/89] mediacodec: AV1 Dolby Vision (profile 10) with the AV1
+ Dolby Vision decoder (mediacodec-dovi-av1)
+
+An AV1 Dolby Vision stream (profile 10) went to the plain AV1 decoder,
+the picture HDR10. VLC 3's Matroska / MP4 demuxers do not read the
+container's Dolby Vision configuration; the app does (its own probe) and
+says so with the new option mediacodec-dovi-av1: the decoder is opened
+as "video/dolby-vision" with the profile DolbyVisionProfileDvav110
+(0x400) - an Amlogic S928X box's OMX.amlogic.dolby-vision.dav1.decoder,
+as the firmware's own player opens it - and its pictures are paced as
+the other Dolby Vision decoders'. Without such a decoder: the AV1 one. The
+NDK API tells the decoder the profile (an OMX one too, not only Codec2).
+
+(Restarted into the Dolby Vision decoder at the first frame's RPU, as an
+HEVC stream is, the output switched to Dolby Vision for a moment and
+fell back to HDR10.)
+
+Message-Id: <20261212-mediacodec-av1-dolby-vision@djnice>
+---
+ modules/codec/omxil/mediacodec.c     | 31 +++++++++++++++++++++++++++-
+ modules/codec/omxil/mediacodec_ndk.c |  3 ++-
+ 2 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/modules/codec/omxil/mediacodec.c b/modules/codec/omxil/mediacodec.c
+index 57366e025a..bca7c2b834 100644
+--- a/modules/codec/omxil/mediacodec.c
++++ b/modules/codec/omxil/mediacodec.c
+@@ -863,6 +863,10 @@ vlc_module_begin ()
+              MEDIACODEC_DOVI_FEL_TEXT, MEDIACODEC_DOVI_FEL_LONGTEXT, true)
+     add_bool(CFG_PREFIX "dovi-demo", false,
+              MEDIACODEC_DOVI_DEMO_TEXT, MEDIACODEC_DOVI_DEMO_LONGTEXT, true)
++    add_bool(CFG_PREFIX "dovi-av1", false,
++             "AV1 Dolby Vision",
++             "The AV1 stream is Dolby Vision profile 10 (the container says so): "
++             "the AV1 Dolby Vision decoder, when the device has one.", true)
+     add_bool(CFG_PREFIX "dovi-hdr10plus", false,
+              MEDIACODEC_DOVI_HDR10PLUS_TEXT, MEDIACODEC_DOVI_HDR10PLUS_LONGTEXT, true)
+     add_bool(CFG_PREFIX "dovi-no-hdr10plus", false,
+@@ -1383,7 +1387,25 @@ static int OpenDecoder(vlc_object_t *p_this, pf_MediaCodecApi_init pf_init)
+         free(p_sys);
+         return VLC_EGENERIC;
+     }
+-    if (p_sys->api.configure(&p_sys->api, i_profile) != 0)
++    /* AV1 Dolby Vision (profile 10, the app's option: the container's Dolby
++     * Vision configuration said so): the AV1 Dolby Vision decoder from the
++     * start, as an Amlogic firmware's own player opens it (restarted into it
++     * at the first frame, its output stayed HDR10) */
++    bool b_av1_dovi = false;
++    if (p_dec->fmt_in.i_cat == VIDEO_ES && p_dec->fmt_in.i_codec == VLC_CODEC_AV1
++     && var_InheritBool(p_dec, CFG_PREFIX "dovi-av1")
++     && var_InheritBool(p_dec, CFG_PREFIX "dr"))
++    {
++        p_sys->api.psz_mime = "video/dolby-vision";
++        if (p_sys->api.configure(&p_sys->api, 0x400 /* DolbyVisionProfileDvav110 */) == 0)
++            b_av1_dovi = true;
++        else
++        {
++            msg_Warn(p_dec, "Dolby Vision profile 10: no AV1 Dolby Vision decoder, AV1");
++            p_sys->api.psz_mime = mime;
++        }
++    }
++    if (!b_av1_dovi && p_sys->api.configure(&p_sys->api, i_profile) != 0)
+     {
+         /* If the device can't handle video/wvc1,
+          * it can probably handle video/x-ms-wmv */
+@@ -1422,6 +1444,13 @@ static int OpenDecoder(vlc_object_t *p_this, pf_MediaCodecApi_init pf_init)
+             break;
+         }
+         p_sys->video.i_profile = i_profile;
++        if (b_av1_dovi)
++        {
++            msg_Info(p_dec, "Dolby Vision profile 10 (AV1): decoder %s",
++                     p_sys->api.psz_name);
++            p_sys->video.b_dovi = true;
++            p_sys->video.i_dovi_mc_profile = 0x400;
++        }
+         /* Dolby Vision: only with direct rendering (the decoder's metadata
+          * stays with the frames on the way to the display) */
+         p_sys->video.b_dovi_probe = p_dec->fmt_in.i_codec == VLC_CODEC_HEVC
+diff --git a/modules/codec/omxil/mediacodec_ndk.c b/modules/codec/omxil/mediacodec_ndk.c
+index 028e15c258..9e4d3d60cd 100644
+--- a/modules/codec/omxil/mediacodec_ndk.c
++++ b/modules/codec/omxil/mediacodec_ndk.c
+@@ -369,7 +369,8 @@ static int Start(mc_api *api, union mc_api_args *p_args)
+          * Codec2 one (Android 12+) keeps its default otherwise, profile 5
+          * (IPTPQc2), also for a profile 8.1 stream; the Dune app's player
+          * sets it */
+-        if (p_args->video.i_dovi_profile > 0 && strncmp(api->psz_name, "c2.", 3) == 0)
++        if (p_args->video.i_dovi_profile > 0 && (strncmp(api->psz_name, "c2.", 3) == 0
++         || p_args->video.i_dovi_profile == 0x400 /* AV1, profile 10: an OMX one too */))
+             syms.AMediaFormat.setInt32(p_sys->p_format, "profile", p_args->video.i_dovi_profile);
+         /* the frame rate: Amlogic's decoder estimates it otherwise (an
+          * iPhone 60 fps HEVC has no VUI timing: ~27 fps; a 23.976 fps film
+-- 
+2.47.3
+

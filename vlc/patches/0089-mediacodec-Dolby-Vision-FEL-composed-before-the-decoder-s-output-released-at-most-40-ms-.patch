@@ -1,8 +1,8 @@
-From e9d28b423d29d8248f7204589ac11b6f35113c69 Mon Sep 17 00:00:00 2001
+From ad210e8afbe5005b943c872a7f0e7a45fab1c022 Mon Sep 17 00:00:00 2001
 From: djnice <djnice@freemail.hu>
-Date: Thu, 10 Dec 2026 14:28:59 +0000
-Subject: [PATCH] mediacodec: Dolby Vision FEL composed before the decoder's
- output released at most 40 ms ahead
+Date: Sat, 19 Dec 2026 10:51:52 +0000
+Subject: [PATCH 84/89] mediacodec: Dolby Vision FEL composed before the
+ decoder's output released at most 40 ms ahead
 
 The Dolby Vision pictures are dated 140 ms early (up to 30 fps) and
 released for their real time (DoviReleaseAhead): ahead of the vout's
@@ -23,18 +23,18 @@ Message-Id: <20261210-mediacodec-dovi-zidoo-release-ahead@djnice>
  1 file changed, 11 insertions(+)
 
 diff --git a/modules/codec/omxil/mediacodec.c b/modules/codec/omxil/mediacodec.c
-index 608cd0a23b..1eca25f18b 100644
+index c2fc382036..b370436222 100644
 --- a/modules/codec/omxil/mediacodec.c
 +++ b/modules/codec/omxil/mediacodec.c
-@@ -740,6 +740,7 @@ static int Audio_ProcessOutput(decoder_t *, mc_api_out *, picture_t **,
+@@ -753,6 +753,7 @@ static int Audio_ProcessOutput(decoder_t *, mc_api_out *, picture_t **,
                                 block_t **);
  
  static void DecodeFlushLocked(decoder_t *);
 +static bool DoviRestartOnFlush(decoder_t *);
- static void DecodeFlush(decoder_t *);
- static void StopMediaCodec(decoder_t *);
- static void *OutThread(void *);
-@@ -1791,6 +1792,16 @@ static int Video_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
+ static void DropSkippedTimes(decoder_t *, int64_t);
+ static void VC1PtsPut(decoder_t *, const block_t *);
+ static vlc_tick_t VC1PtsGet(decoder_t *, vlc_tick_t);
+@@ -1852,6 +1853,16 @@ static int Video_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
                         ? DOVI_RELEASE_AHEAD : DOVI_RELEASE_AHEAD_FAST;
              else
                  i_lead = DoviReleaseAhead(p_dec, p_sys->video.p_mvc && !p_sys->video.b_dovi);
@@ -48,9 +48,9 @@ index 608cd0a23b..1eca25f18b 100644
 +             * none). At most DOVI_RELEASE_AHEAD_FAST there. */
 +            if (DoviRestartOnFlush(p_dec) && i_lead > DOVI_RELEASE_AHEAD_FAST)
 +                i_lead = DOVI_RELEASE_AHEAD_FAST;
+             if (p_sys->video.i_release_lead > 0 && !p_sys->video.b_dovi && !p_sys->video.p_mvc)
+                 i_lead = p_sys->video.i_release_lead;
              p_pic->date -= i_lead;
-         }
-         p_sys->video.release_lead[p_out->buf.i_index % DVINFO_RING] = i_lead;
 -- 
 2.47.3
 

@@ -1,0 +1,101 @@
+From 5b67c11c83de7714873d37a0ce3fef80611e606f Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Mon, 21 Dec 2026 07:35:52 +0000
+Subject: [PATCH 89/89] mediacodec: an AV1 Dolby Vision stream without its
+ HDR10+ metadata
+
+A hybrid AV1 film (Dolby Vision profile 10.1 with HDR10+) went out as
+HDR10 with the AV1 Dolby Vision decoder (0077) too: Amlogic's Codec2
+decoder names the pictures HDR10+ as soon as it finds that metadata, and
+the HDMI output follows it (Homatics firmware 8963). The firmware's own
+player leaves it out and gets Dolby Vision. The HDR10+ metadata OBUs are
+taken out for that decoder, as mediacodec-dovi-no-hdr10plus does with an
+HEVC stream's SEI messages; the RPU's and all others stay.
+
+Message-Id: <20261221-mediacodec-av1-dolby-vision-hdr10plus@djnice>
+---
+ modules/codec/omxil/mediacodec.c | 61 ++++++++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+diff --git a/modules/codec/omxil/mediacodec.c b/modules/codec/omxil/mediacodec.c
+index ff9b3ab463..71ee5bdd6b 100644
+--- a/modules/codec/omxil/mediacodec.c
++++ b/modules/codec/omxil/mediacodec.c
+@@ -2752,6 +2752,65 @@ static vlc_tick_t VC1PtsGet(decoder_t *p_dec, vlc_tick_t i_dec_ts)
+     return ts;
+ }
+ 
++/*
++ * A temporal unit of an AV1 Dolby Vision stream (profile 10) for the AV1 Dolby
++ * Vision decoder: its HDR10+ metadata OBUs taken out, the others (the RPU's
++ * too) as they are. With HDR10+ in the stream Amlogic's Codec2 decoder names
++ * the pictures HDR10+ and the output goes to HDR10, not to Dolby Vision; the
++ * firmware's own player leaves them out as well.
++ */
++static void DoviStripHdr10PlusAv1(decoder_t *p_dec, block_t *p_block)
++{
++    decoder_sys_t *p_sys = p_dec->p_sys;
++    uint8_t *p = p_block->p_buffer;
++    const size_t n = p_block->i_buffer;
++    size_t i = 0, o = 0;
++    while (i < n)
++    {
++        const uint8_t i_head = p[i];
++        const size_t i_left = n - i;
++        size_t i_hdr = 1 + ((i_head >> 2) & 1); /* the extension byte */
++        size_t i_size = i_left; /* the whole OBU */
++        if (i_head & 0x80)
++            i_hdr = i_left; /* not an OBU: the rest as it is */
++        else if (i_head & 0x02)
++        {
++            uint64_t i_payload = 0;
++            unsigned k = 0;
++            for (; k < 8 && i_hdr + k < i_left; k++)
++            {
++                i_payload |= (uint64_t)(p[i + i_hdr + k] & 0x7F) << (7 * k);
++                if (!(p[i + i_hdr + k] & 0x80))
++                    break;
++            }
++            if (k == 8 || i_hdr + k >= i_left || i_payload > i_left - i_hdr - k - 1)
++                i_hdr = i_left; /* cut off: the rest as it is */
++            else
++            {
++                i_hdr += k + 1;
++                i_size = i_hdr + i_payload;
++            }
++        }
++        /* OBU_METADATA, METADATA_TYPE_ITUT_T35: country 0xB5, provider 0x003C
++         * (Samsung), oriented code 1, application 4 */
++        static const uint8_t hdr10plus[] = { 0x04, 0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04 };
++        if (((i_head >> 3) & 0xF) == 5 && i_size >= i_hdr + sizeof(hdr10plus)
++         && !memcmp(&p[i + i_hdr], hdr10plus, sizeof(hdr10plus)))
++        {
++            if (p_sys->video.i_hdr10plus_stripped++ == 0)
++                msg_Info(p_dec, "AV1 Dolby Vision with HDR10+ (hybrid): HDR10+ taken out for the Dolby Vision decoder");
++        }
++        else
++        {
++            if (o != i)
++                memmove(&p[o], &p[i], i_size);
++            o += i_size;
++        }
++        i += i_size;
++    }
++    p_block->i_buffer = o;
++}
++
+ static int Video_OnNewBlock(decoder_t *p_dec, block_t **pp_block)
+ {
+     decoder_sys_t *p_sys = p_dec->p_sys;
+@@ -2761,6 +2820,8 @@ static int Video_OnNewBlock(decoder_t *p_dec, block_t **pp_block)
+                       p_block->i_pts ? VLC_TICK_INVALID : p_block->i_dts);
+     if (HasSkippedPictures(p_dec))
+         VC1PtsPut(p_dec, p_block);
++    if (p_sys->video.b_dovi && p_dec->fmt_in.i_codec == VLC_CODEC_AV1)
++        DoviStripHdr10PlusAv1(p_dec, p_block);
+ 
+     return 1;
+ }
+-- 
+2.47.3
+

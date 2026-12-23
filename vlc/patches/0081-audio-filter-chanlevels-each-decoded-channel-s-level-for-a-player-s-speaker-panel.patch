@@ -1,0 +1,377 @@
+From 150d662dee5a63c963f4fc050619d875347de2c2 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Mon, 14 Dec 2026 19:13:58 +0000
+Subject: [PATCH 76/89] audio filter: chanlevels - each decoded channel's level
+ for a player's speaker panel
+
+The player's information panel shows which speakers sound. The decoded
+sound's peak and RMS level of each channel, 25 ms at a time, with the
+time it is heard at (the block's mdate, CLOCK_MONOTONIC), go into a
+ring the app maps: <app files>/chanlevels (the package name from
+/proc/self/cmdline, as the audiotrack's files/audioout). It is measured
+only while <app files>/chanlevels_on is there (looked at twice a
+second).
+
+The filter runs on the decoder's channels, before the remix to the
+output's, and takes the input in its own sample format (FL32, S32N,
+S16N): nothing is converted. A pass-through output has no filters: its
+mask is left 0.
+
+The player adds it with the instance's --audio-filter: a media
+player's "audio-filter" variable now inherits it (it was a plain one,
+so the option never reached an audio output under a player; setting an
+equalizer still replaces it).
+
+Message-Id: <20261214-audio-filter-chanlevels@djnice>
+---
+ lib/media_player.c                |   2 +-
+ modules/audio_filter/Makefile.am  |   3 +
+ modules/audio_filter/chanlevels.c | 303 ++++++++++++++++++++++++++++++
+ 3 files changed, 307 insertions(+), 1 deletion(-)
+ create mode 100755 modules/audio_filter/chanlevels.c
+
+diff --git a/lib/media_player.c b/lib/media_player.c
+index 0fd04c5c24..7250c71427 100644
+--- a/lib/media_player.c
++++ b/lib/media_player.c
+@@ -718,7 +718,7 @@ libvlc_media_player_new( libvlc_instance_t *instance )
+     var_Create (mp, "mute", VLC_VAR_BOOL);
+     var_Create (mp, "volume", VLC_VAR_FLOAT);
+     var_Create (mp, "corks", VLC_VAR_INTEGER);
+-    var_Create (mp, "audio-filter", VLC_VAR_STRING);
++    var_Create (mp, "audio-filter", VLC_VAR_STRING | VLC_VAR_DOINHERIT);
+     var_Create (mp, "role", VLC_VAR_STRING | VLC_VAR_DOINHERIT);
+     var_Create (mp, "amem-data", VLC_VAR_ADDRESS);
+     var_Create (mp, "amem-setup", VLC_VAR_ADDRESS);
+diff --git a/modules/audio_filter/Makefile.am b/modules/audio_filter/Makefile.am
+index 309074c75b..d15c8bfc3e 100644
+--- a/modules/audio_filter/Makefile.am
++++ b/modules/audio_filter/Makefile.am
+@@ -1,5 +1,7 @@
+ audio_filterdir = $(pluginsdir)/audio_filter
+ 
++libchanlevels_plugin_la_SOURCES = audio_filter/chanlevels.c
++libchanlevels_plugin_la_LIBADD = $(LIBM)
+ libaudiobargraph_a_plugin_la_SOURCES = audio_filter/audiobargraph_a.c
+ libaudiobargraph_a_plugin_la_LIBADD = $(LIBM)
+ libchorus_flanger_plugin_la_SOURCES = audio_filter/chorus_flanger.c
+@@ -36,6 +38,7 @@ libspatializer_plugin_la_LIBADD = $(LIBM)
+ 
+ audio_filter_LTLIBRARIES = \
+ 	libaudiobargraph_a_plugin.la \
++	libchanlevels_plugin.la \
+ 	libchorus_flanger_plugin.la \
+ 	libcompressor_plugin.la \
+ 	libequalizer_plugin.la \
+diff --git a/modules/audio_filter/chanlevels.c b/modules/audio_filter/chanlevels.c
+new file mode 100755
+index 0000000000..1d08c381f3
+--- /dev/null
++++ b/modules/audio_filter/chanlevels.c
+@@ -0,0 +1,303 @@
++/*****************************************************************************
++ * chanlevels.c: each channel's level, for a player's speaker panel
++ *****************************************************************************
++ * Copyright (C) 2026 djnice
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License as published by
++ * the Free Software Foundation; either version 2.1 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with this program; if not, write to the Free Software Foundation,
++ * Inc., 51 Franklin Street, Fifth Floor, Boston MA 02110-1301, USA.
++ *****************************************************************************/
++
++/*
++ * The decoded sound's peak and RMS level of each channel, 25 ms at a time,
++ * with the time it is heard at (the block's date: mdate(), CLOCK_MONOTONIC),
++ * in a ring the app maps: <app files>/chanlevels (the package name from
++ * /proc/self/cmdline, as the audiotrack's files/audioout). It runs on the
++ * decoder's channels, before the remix to the output's (a 7.1 film shows 7.1
++ * on a stereo output), in the input's own sample format: it changes nothing.
++ * It measures only while <app files>/chanlevels_on is there (looked at twice a
++ * second): the player's panel is open.
++ */
++
++#ifdef HAVE_CONFIG_H
++# include "config.h"
++#endif
++
++#include <errno.h>
++#include <math.h>
++#include <fcntl.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <vlc_common.h>
++#include <vlc_plugin.h>
++#include <vlc_aout.h>
++#include <vlc_filter.h>
++
++#define CL_MAGIC   0x31564C43u /* "CLV1" */
++#define CL_ENTRIES 128         /* 3.2 s: more than the output's buffer */
++#define CL_WINDOW_MS 25
++
++/* The app's view, little endian (ARM): a 64 byte header and the ring */
++struct cl_entry
++{
++    int64_t date;                  /* µs, CLOCK_MONOTONIC: its first sample heard */
++    float   peak[AOUT_CHAN_MAX];   /* 0..1, the channels in VLC's (wg4) order */
++    float   rms[AOUT_CHAN_MAX];
++};
++
++struct cl_map
++{
++    uint32_t magic;
++    _Atomic uint32_t seq;          /* entries written: the newest is (seq - 1) % CL_ENTRIES */
++    uint32_t mask;                 /* the input's channels (AOUT_CHAN_*), 0: no sound measured */
++    uint32_t channels;
++    uint32_t rate;
++    uint32_t format;               /* the input's sample format (fourcc) */
++    uint32_t window_ms;
++    uint32_t entries;
++    uint32_t entry_size;
++    uint32_t reserved[7];
++    struct cl_entry e[CL_ENTRIES];
++};
++
++struct filter_sys_t
++{
++    struct cl_map *map;
++    char psz_on[192];
++    bool on;
++    vlc_tick_t next_check;
++
++    unsigned channels;
++    unsigned window;               /* samples in an entry */
++    /* the entry being summed */
++    vlc_tick_t date;
++    vlc_tick_t end;                /* the date after its last sample */
++    unsigned samples;
++    float peak[AOUT_CHAN_MAX];
++    double sum[AOUT_CHAN_MAX];
++};
++
++static int  Open (vlc_object_t *);
++static void Close(vlc_object_t *);
++
++vlc_module_begin()
++    set_shortname(N_("Channel levels"))
++    set_description(N_("Each channel's level for the player's speaker panel"))
++    set_category(CAT_AUDIO)
++    set_subcategory(SUBCAT_AUDIO_AFILTER)
++    set_capability("audio filter", 0)
++    set_callbacks(Open, Close)
++vlc_module_end()
++
++/* <app files>/<name>; false: not an app's process */
++static bool AppFile(char *psz, size_t size, const char *name)
++{
++    char psz_pkg[128] = "";
++    FILE *f = fopen("/proc/self/cmdline", "r");
++    if (f == NULL)
++        return false;
++    size_t n = fread(psz_pkg, 1, sizeof(psz_pkg) - 1, f);
++    fclose(f);
++    psz_pkg[n] = 0;
++    char *psz_colon = strchr(psz_pkg, ':'); /* a service process */
++    if (psz_colon != NULL)
++        *psz_colon = 0;
++    if (psz_pkg[0] == 0 || strchr(psz_pkg, '/') != NULL)
++        return false;
++    snprintf(psz, size, "/data/data/%s/files/%s", psz_pkg, name);
++    return true;
++}
++
++/* the length of [n] samples at [rate] */
++static vlc_tick_t SamplesTime(unsigned n, unsigned rate)
++{
++    return (vlc_tick_t)n * CLOCK_FREQ / rate;
++}
++
++static void Reset(filter_sys_t *sys)
++{
++    sys->samples = 0;
++    sys->date = VLC_TICK_INVALID;
++    sys->end = VLC_TICK_INVALID;
++    for (unsigned i = 0; i < AOUT_CHAN_MAX; i++)
++    {
++        sys->peak[i] = 0.f;
++        sys->sum[i] = 0.;
++    }
++}
++
++static void Store(filter_sys_t *sys)
++{
++    struct cl_map *map = sys->map;
++    uint32_t seq = atomic_load_explicit(&map->seq, memory_order_relaxed);
++    struct cl_entry *e = &map->e[seq % CL_ENTRIES];
++
++    e->date = sys->date;
++    for (unsigned i = 0; i < AOUT_CHAN_MAX; i++)
++    {
++        bool has = i < sys->channels && sys->samples > 0;
++        e->peak[i] = has ? sys->peak[i] : 0.f;
++        e->rms[i] = has ? (float)sqrt(sys->sum[i] / sys->samples) : 0.f;
++    }
++    atomic_store_explicit(&map->seq, seq + 1, memory_order_release);
++    Reset(sys);
++}
++
++/* [n] samples of [b] from [from] into the entry; scale: to -1..1 */
++#define SUM(type, scale) do { \
++    const type *p = (const type *)b->p_buffer + (size_t)from * nch; \
++    for (unsigned s = 0; s < n; s++) \
++        for (unsigned c = 0; c < nch; c++) \
++        { \
++            float v = (float)*p++ * (scale); \
++            float a = fabsf(v); \
++            if (a > sys->peak[c]) \
++                sys->peak[c] = a; \
++            sys->sum[c] += (double)(v * v); \
++        } \
++} while (0)
++
++static block_t *Process(filter_t *filter, block_t *b)
++{
++    filter_sys_t *sys = filter->p_sys;
++    const vlc_tick_t now = mdate();
++
++    if (now >= sys->next_check)
++    {
++        bool on = access(sys->psz_on, F_OK) == 0;
++        if (on != sys->on)
++            Reset(sys);
++        sys->on = on;
++        sys->next_check = now + VLC_TICK_FROM_MS(500);
++    }
++    if (!sys->on || b->i_nb_samples == 0 || b->i_pts == VLC_TICK_INVALID)
++        return b;
++
++    const unsigned nch = sys->channels;
++    const unsigned rate = filter->fmt_in.audio.i_rate;
++    /* a jump in the dates (a seek, a gap): the entry so far stored */
++    if (sys->samples > 0 && (b->i_pts > sys->end + VLC_TICK_FROM_MS(20)
++                          || b->i_pts + VLC_TICK_FROM_MS(20) < sys->end))
++        Store(sys);
++
++    unsigned from = 0;
++    while (from < b->i_nb_samples)
++    {
++        if (sys->samples == 0)
++            sys->date = b->i_pts + SamplesTime(from, rate);
++        unsigned n = __MIN(b->i_nb_samples - from, sys->window - sys->samples);
++        switch (filter->fmt_in.audio.i_format)
++        {
++            case VLC_CODEC_FL32: SUM(float, 1.f); break;
++            case VLC_CODEC_S32N: SUM(int32_t, 1.f / 2147483648.f); break;
++            case VLC_CODEC_S16N: SUM(int16_t, 1.f / 32768.f); break;
++        }
++        sys->samples += n;
++        from += n;
++        if (sys->samples >= sys->window)
++            Store(sys);
++    }
++    sys->end = b->i_pts + SamplesTime(b->i_nb_samples, rate);
++    return b;
++}
++
++static void Flush(filter_t *filter)
++{
++    Reset(filter->p_sys);
++}
++
++static int Open(vlc_object_t *obj)
++{
++    filter_t *filter = (filter_t *)obj;
++    audio_format_t *in = &filter->fmt_in.audio;
++
++    if (in->channel_type != AUDIO_CHANNEL_TYPE_BITMAP || in->i_rate == 0)
++        return VLC_EGENERIC;
++    unsigned nch = aout_FormatNbChannels(in);
++    if (nch == 0 || nch > AOUT_CHAN_MAX)
++        return VLC_EGENERIC;
++
++    char psz_path[192];
++    filter_sys_t *sys = calloc(1, sizeof(*sys));
++    if (unlikely(sys == NULL))
++        return VLC_ENOMEM;
++    if (!AppFile(psz_path, sizeof(psz_path), "chanlevels")
++     || !AppFile(sys->psz_on, sizeof(sys->psz_on), "chanlevels_on"))
++    {
++        free(sys);
++        return VLC_EGENERIC;
++    }
++    int fd = open(psz_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++    if (fd < 0 || ftruncate(fd, sizeof(struct cl_map)) != 0)
++    {
++        msg_Warn(filter, "%s: %s", psz_path, vlc_strerror_c(errno));
++        if (fd >= 0)
++            close(fd);
++        free(sys);
++        return VLC_EGENERIC;
++    }
++    void *p = mmap(NULL, sizeof(struct cl_map), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (p == MAP_FAILED)
++    {
++        free(sys);
++        return VLC_EGENERIC;
++    }
++    sys->map = p;
++
++    /* the input as it comes when it is one of these: nothing converted */
++    if (in->i_format != VLC_CODEC_FL32 && in->i_format != VLC_CODEC_S32N
++     && in->i_format != VLC_CODEC_S16N)
++        in->i_format = VLC_CODEC_FL32;
++    aout_FormatPrepare(in);
++    filter->fmt_out.audio = *in;
++
++    sys->channels = nch;
++    sys->window = __MAX(1u, in->i_rate * CL_WINDOW_MS / 1000);
++    sys->next_check = VLC_TICK_INVALID;
++    Reset(sys);
++
++    struct cl_map *map = sys->map;
++    map->mask = 0; /* (a reader meanwhile: no channels) */
++    map->magic = CL_MAGIC;
++    map->channels = nch;
++    map->rate = in->i_rate;
++    map->format = in->i_format;
++    map->window_ms = CL_WINDOW_MS;
++    map->entries = CL_ENTRIES;
++    map->entry_size = sizeof(struct cl_entry);
++    atomic_thread_fence(memory_order_release);
++    map->mask = in->i_physical_channels;
++
++    filter->p_sys = sys;
++    filter->pf_audio_filter = Process;
++    filter->pf_flush = Flush;
++    msg_Dbg(filter, "channel levels of %u channels (0x%x), %4.4s %u Hz", nch,
++            in->i_physical_channels, (const char *)&in->i_format, in->i_rate);
++    return VLC_SUCCESS;
++}
++
++static void Close(vlc_object_t *obj)
++{
++    filter_t *filter = (filter_t *)obj;
++    filter_sys_t *sys = filter->p_sys;
++
++    sys->map->mask = 0; /* no sound measured: a passthrough, a stop */
++    munmap(sys->map, sizeof(struct cl_map));
++    free(sys);
++}
+-- 
+2.47.3
+

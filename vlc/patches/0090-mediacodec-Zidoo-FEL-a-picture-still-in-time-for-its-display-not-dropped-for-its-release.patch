@@ -1,7 +1,7 @@
-From ef9152cd17cbf2d705bb7ee9cfbb46af110e3e32 Mon Sep 17 00:00:00 2001
+From ec0c89ddf6abb4bb01d5650e8e6e6a5ecf3fc2cf Mon Sep 17 00:00:00 2001
 From: djnice <djnice@freemail.hu>
 Date: Thu, 10 Dec 2026 15:03:04 +0000
-Subject: [PATCH] mediacodec: Zidoo FEL, a picture still in time for its
+Subject: [PATCH 85/89] mediacodec: Zidoo FEL, a picture still in time for its
  display not dropped for its release-ahead date
 
 With the Zidoo firmwares' FEL module (dvfp_restart_on_flush) a picture is
@@ -18,10 +18,10 @@ Message-Id: <20261210-mediacodec-dovi-zidoo-in-time-forced@djnice>
  1 file changed, 22 insertions(+)
 
 diff --git a/modules/codec/omxil/mediacodec.c b/modules/codec/omxil/mediacodec.c
-index 1eca25f18b..292f3d4a5a 100644
+index b370436222..57366e025a 100644
 --- a/modules/codec/omxil/mediacodec.c
 +++ b/modules/codec/omxil/mediacodec.c
-@@ -655,6 +655,8 @@ struct decoder_sys_t
+@@ -659,6 +659,8 @@ struct decoder_sys_t
              int i_profile; /* the HEVC profile the decoder was chosen for */
              dvfp *p_dvfp;
              bool b_dovi; /* the Dolby Vision decoder is in use */
@@ -30,9 +30,9 @@ index 1eca25f18b..292f3d4a5a 100644
              /* every picture released ahead (DOVI_RELEASE_AHEAD), not only
               * Dolby Vision and 3D MVC ones */
              bool b_release_ahead;
-@@ -1803,6 +1805,26 @@ static int Video_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
-             if (DoviRestartOnFlush(p_dec) && i_lead > DOVI_RELEASE_AHEAD_FAST)
-                 i_lead = DOVI_RELEASE_AHEAD_FAST;
+@@ -1866,6 +1868,26 @@ static int Video_ProcessOutput(decoder_t *p_dec, mc_api_out *p_out,
+             if (p_sys->video.i_release_lead > 0 && !p_sys->video.b_dovi && !p_sys->video.p_mvc)
+                 i_lead = p_sys->video.i_release_lead;
              p_pic->date -= i_lead;
 +            /* ... and the vout drops a picture 20 ms later than that date,
 +             * still up to i_lead - 20 ms before its real time: about 1 % of

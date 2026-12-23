@@ -1,0 +1,939 @@
+From 6b2bd48e2e1b55c2e6bbe71113e5b81e5db35170 Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Tue, 15 Dec 2026 08:41:57 +0000
+Subject: [PATCH 77/89] chanlevels: the levels of a pass-through too, its
+ frames decoded for them
+
+A pass-through output (TrueHD, DTS, DTS-HD, AC-3, E-AC-3) had no levels:
+its blocks go out as they are, no audio filter runs. chanlevels is now
+put before the IEC 61937 converter when --audio-filter asks for it (and
+on the raw TrueHD, that has no converter). It hands the blocks on
+untouched; a copy is decoded with libavcodec by a thread of its own (a
+nice of 10, one thread), only while the player's panel is open. The
+frames not heard yet are kept meanwhile, so that the panel starts with
+what is heard (without them the first levels came as late as the output
+is fed ahead, up to 2 s). The decoding is given up when it takes more
+than 60 % of a core.
+
+The decoded sound is measured to a ring of its own all the time, and
+copied to the app's while the panel is open: levels at once there too. A
+flush forgets the entries that are not heard any more.
+
+Checked on a host against ffmpeg's decode: peaks and RMS within 0.01 dB
+(TrueHD, TrueHD Atmos, DTS-HD MA, DTS, AC-3, E-AC-3).
+
+Message-Id: <20261215-audio-filter-chanlevels-passthrough@djnice>
+---
+ modules/audio_filter/Makefile.am  |   5 +
+ modules/audio_filter/chanlevels.c | 690 ++++++++++++++++++++++++++----
+ src/audio_output/filters.c        |  31 +-
+ 3 files changed, 644 insertions(+), 82 deletions(-)
+
+diff --git a/modules/audio_filter/Makefile.am b/modules/audio_filter/Makefile.am
+index d15c8bfc3e..88284eaafd 100644
+--- a/modules/audio_filter/Makefile.am
++++ b/modules/audio_filter/Makefile.am
+@@ -1,7 +1,12 @@
+ audio_filterdir = $(pluginsdir)/audio_filter
+ 
+ libchanlevels_plugin_la_SOURCES = audio_filter/chanlevels.c
++libchanlevels_plugin_la_CFLAGS = $(AM_CFLAGS)
+ libchanlevels_plugin_la_LIBADD = $(LIBM)
++if HAVE_AVCODEC
++libchanlevels_plugin_la_CFLAGS += $(AVCODEC_CFLAGS) -DCHANLEVELS_AVCODEC
++libchanlevels_plugin_la_LIBADD += $(AVCODEC_LIBS)
++endif
+ libaudiobargraph_a_plugin_la_SOURCES = audio_filter/audiobargraph_a.c
+ libaudiobargraph_a_plugin_la_LIBADD = $(LIBM)
+ libchorus_flanger_plugin_la_SOURCES = audio_filter/chorus_flanger.c
+diff --git a/modules/audio_filter/chanlevels.c b/modules/audio_filter/chanlevels.c
+index 1d08c381f3..c882187b00 100755
+--- a/modules/audio_filter/chanlevels.c
++++ b/modules/audio_filter/chanlevels.c
+@@ -19,14 +19,24 @@
+  *****************************************************************************/
+ 
+ /*
+- * The decoded sound's peak and RMS level of each channel, 25 ms at a time,
+- * with the time it is heard at (the block's date: mdate(), CLOCK_MONOTONIC),
+- * in a ring the app maps: <app files>/chanlevels (the package name from
+- * /proc/self/cmdline, as the audiotrack's files/audioout). It runs on the
+- * decoder's channels, before the remix to the output's (a 7.1 film shows 7.1
+- * on a stereo output), in the input's own sample format: it changes nothing.
+- * It measures only while <app files>/chanlevels_on is there (looked at twice a
+- * second): the player's panel is open.
++ * The sound's peak and RMS level of each channel, 25 ms at a time, with the
++ * time it is heard at (the block's date: mdate(), CLOCK_MONOTONIC), in a ring
++ * the app maps: <app files>/chanlevels (the package name from
++ * /proc/self/cmdline, as the audiotrack's files/audioout). The ring is
++ * written only while <app files>/chanlevels_on is there (looked at five times
++ * a second): the player's panel is open.
++ *
++ * Decoded sound: measured on the decoder's channels, before the remix to the
++ * output's (a 7.1 film shows 7.1 on a stereo output), in the input's own
++ * sample format: nothing is converted.
++ *
++ * A pass-through (TrueHD, DTS, DTS-HD, AC-3, E-AC-3): the blocks go on as
++ * they are, and a copy of them is decoded for the levels only, by a thread of
++ * its own (a low priority one: the sound does not wait for it) and only while
++ * the panel is open. The frames not heard yet are kept meanwhile (a second or
++ * two, as far ahead as the output is fed), so that an opened panel starts
++ * with what is heard. An Atmos / DTS:X track's levels are those of its
++ * channel presentation (7.1 at most: the objects are mixed into it).
+  */
+ 
+ #ifdef HAVE_CONFIG_H
+@@ -41,21 +51,41 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <sys/resource.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include <vlc_common.h>
+ #include <vlc_plugin.h>
+ #include <vlc_aout.h>
++#include <vlc_block.h>
+ #include <vlc_filter.h>
+ 
++#ifdef CHANLEVELS_AVCODEC
++# include <libavcodec/avcodec.h>
++# include <libavutil/channel_layout.h>
++# include <libavutil/opt.h>
++# include <vlc_avcodec.h>
++#endif
++
+ #define CL_MAGIC   0x31564C43u /* "CLV1" */
+-#define CL_ENTRIES 128         /* 3.2 s: more than the output's buffer */
++#ifndef CL_ENTRIES
++# define CL_ENTRIES 128        /* 3.2 s: more than the output's buffer */
++#endif
+ #define CL_WINDOW_MS 25
+ 
++/* a pass-through's frames kept this long after they were heard */
++#define CL_KEEP     VLC_TICK_FROM_MS(300)
++/* and no more than this many bytes of them (TrueHD: 18 Mbit/s, 2 s ahead) */
++#define CL_KEEP_MAX (12u << 20)
++/* the decoding given up when it takes more of a core than this, over this much sound */
++#define CL_CPU_MAX  60 /* % */
++#define CL_CPU_OVER VLC_TICK_FROM_MS(5000)
++
+ /* The app's view, little endian (ARM): a 64 byte header and the ring */
+ struct cl_entry
+ {
+-    int64_t date;                  /* µs, CLOCK_MONOTONIC: its first sample heard */
++    int64_t date;                  /* µs, CLOCK_MONOTONIC: its first sample heard; 0: none */
+     float   peak[AOUT_CHAN_MAX];   /* 0..1, the channels in VLC's (wg4) order */
+     float   rms[AOUT_CHAN_MAX];
+ };
+@@ -64,25 +94,39 @@ struct cl_map
+ {
+     uint32_t magic;
+     _Atomic uint32_t seq;          /* entries written: the newest is (seq - 1) % CL_ENTRIES */
+-    uint32_t mask;                 /* the input's channels (AOUT_CHAN_*), 0: no sound measured */
++    uint32_t mask;                 /* the sound's channels (AOUT_CHAN_*), 0: none measured */
+     uint32_t channels;
+     uint32_t rate;
+-    uint32_t format;               /* the input's sample format (fourcc) */
++    uint32_t format;               /* the input's format (fourcc) */
+     uint32_t window_ms;
+     uint32_t entries;
+     uint32_t entry_size;
+-    uint32_t reserved[7];
++    uint32_t owner;                /* the filter that wrote last */
++    uint32_t reserved[6];
+     struct cl_entry e[CL_ENTRIES];
+ };
+ 
++/* interleaved samples: p its first one, step the distance of the next; planar: step 1 */
++struct cl_plane
++{
++    const uint8_t *p;
++    unsigned step;
++};
++
++enum cl_sample { CL_FLT, CL_S32, CL_S16 };
++
+ struct filter_sys_t
+ {
+     struct cl_map *map;
++    uint32_t id;
+     char psz_on[192];
+     bool on;
+     vlc_tick_t next_check;
+ 
++    /* The measuring: the output's thread (decoded sound) or the decoding one */
++    uint32_t mask;
+     unsigned channels;
++    unsigned rate;
+     unsigned window;               /* samples in an entry */
+     /* the entry being summed */
+     vlc_tick_t date;
+@@ -90,6 +134,34 @@ struct filter_sys_t
+     unsigned samples;
+     float peak[AOUT_CHAN_MAX];
+     double sum[AOUT_CHAN_MAX];
++    /* the ring, and whether the app's is kept the same */
++    struct cl_entry ring[CL_ENTRIES];
++    uint32_t seq;
++    bool shown;
++
++#ifdef CHANLEVELS_AVCODEC
++    /* A pass-through: the frames to decode, the oldest first, and the thread's flags under the lock */
++    bool passthrough;
++    bool dead;                     /* (the output's thread: failed, seen) */
++    vlc_thread_t thread;
++    vlc_mutex_t lock;
++    vlc_cond_t wait;
++    block_t *head;
++    block_t **last;
++    size_t bytes;
++    bool run;                      /* the panel is open */
++    bool flush;                    /* (a seek: what was measured ahead is not heard) */
++    bool gap;                      /* (frames left out: the decoder starts anew) */
++    bool quit;
++    bool failed;                   /* no decoder, or too slow a box */
++    /* the decoding thread's */
++    AVCodecContext *ctx;
++    AVPacket *pkt;
++    AVFrame *frame;
++    bool resync;                   /* (TrueHD: from a major sync on) */
++    int64_t cpu_ns;
++    vlc_tick_t decoded;
++#endif
+ };
+ 
+ static int  Open (vlc_object_t *);
+@@ -107,6 +179,10 @@ vlc_module_end()
+ /* <app files>/<name>; false: not an app's process */
+ static bool AppFile(char *psz, size_t size, const char *name)
+ {
++#ifdef CHANLEVELS_TEST_DIR
++    snprintf(psz, size, CHANLEVELS_TEST_DIR "/%s", name);
++    return true;
++#endif
+     char psz_pkg[128] = "";
+     FILE *f = fopen("/proc/self/cmdline", "r");
+     if (f == NULL)
+@@ -129,6 +205,9 @@ static vlc_tick_t SamplesTime(unsigned n, unsigned rate)
+     return (vlc_tick_t)n * CLOCK_FREQ / rate;
+ }
+ 
++/*****************************************************************************
++ * The ring
++ *****************************************************************************/
+ static void Reset(filter_sys_t *sys)
+ {
+     sys->samples = 0;
+@@ -141,11 +220,62 @@ static void Reset(filter_sys_t *sys)
+     }
+ }
+ 
+-static void Store(filter_sys_t *sys)
++/* the app's ring follows ours from now on, or no more */
++static void Show(filter_sys_t *sys, bool on)
+ {
+     struct cl_map *map = sys->map;
+-    uint32_t seq = atomic_load_explicit(&map->seq, memory_order_relaxed);
+-    struct cl_entry *e = &map->e[seq % CL_ENTRIES];
++
++    if (!on || sys->mask == 0)
++    {
++        sys->shown = false;
++        return;
++    }
++    if (sys->shown)
++        return;
++    map->mask = 0; /* (a reader meanwhile: no channels) */
++    atomic_thread_fence(memory_order_release);
++    memcpy(map->e, sys->ring, sizeof(sys->ring));
++    map->owner = sys->id;
++    map->channels = sys->channels;
++    map->rate = sys->rate;
++    atomic_store_explicit(&map->seq, sys->seq, memory_order_release);
++    map->mask = sys->mask;
++    sys->shown = true;
++}
++
++/* the sound's channels: a new layout starts an empty ring */
++static void SetFormat(filter_sys_t *sys, uint32_t mask, unsigned channels,
++                      unsigned rate)
++{
++    if (mask == sys->mask && rate == sys->rate)
++        return;
++    sys->mask = mask;
++    sys->channels = channels;
++    sys->rate = rate;
++    sys->window = __MAX(1u, rate * CL_WINDOW_MS / 1000);
++    sys->shown = false;
++    for (unsigned i = 0; i < CL_ENTRIES; i++)
++        sys->ring[i].date = 0;
++    Reset(sys);
++}
++
++/* after a flush: what was to be heard is not */
++static void Forget(filter_sys_t *sys)
++{
++    const vlc_tick_t now = mdate();
++    for (unsigned i = 0; i < CL_ENTRIES; i++)
++        if (sys->ring[i].date > now)
++        {
++            sys->ring[i].date = 0;
++            if (sys->shown)
++                sys->map->e[i].date = 0;
++        }
++    Reset(sys);
++}
++
++static void Store(filter_sys_t *sys)
++{
++    struct cl_entry *e = &sys->ring[sys->seq % CL_ENTRIES];
+ 
+     e->date = sys->date;
+     for (unsigned i = 0; i < AOUT_CHAN_MAX; i++)
+@@ -154,83 +284,459 @@ static void Store(filter_sys_t *sys)
+         e->peak[i] = has ? sys->peak[i] : 0.f;
+         e->rms[i] = has ? (float)sqrt(sys->sum[i] / sys->samples) : 0.f;
+     }
+-    atomic_store_explicit(&map->seq, seq + 1, memory_order_release);
++    if (sys->shown)
++        sys->map->e[sys->seq % CL_ENTRIES] = *e;
++    sys->seq++;
++    if (sys->shown)
++        atomic_store_explicit(&sys->map->seq, sys->seq, memory_order_release);
+     Reset(sys);
+ }
+ 
+-/* [n] samples of [b] from [from] into the entry; scale: to -1..1 */
++/* [n] samples of a channel from [from] into the entry's peak and sum; scale: to -1..1 */
+ #define SUM(type, scale) do { \
+-    const type *p = (const type *)b->p_buffer + (size_t)from * nch; \
+-    for (unsigned s = 0; s < n; s++) \
+-        for (unsigned c = 0; c < nch; c++) \
+-        { \
+-            float v = (float)*p++ * (scale); \
+-            float a = fabsf(v); \
+-            if (a > sys->peak[c]) \
+-                sys->peak[c] = a; \
+-            sys->sum[c] += (double)(v * v); \
+-        } \
++    const type *p = (const type *)in[c].p + (size_t)from * in[c].step; \
++    for (unsigned s = 0; s < n; s++, p += in[c].step) \
++    { \
++        float v = (float)*p * (scale); \
++        float a = fabsf(v); \
++        if (a > peak) \
++            peak = a; \
++        sum += v * v; \
++    } \
+ } while (0)
+ 
+-static block_t *Process(filter_t *filter, block_t *b)
++/* [count] samples of each channel (wg4 order), the first one heard at [date] */
++static void Measure(filter_sys_t *sys, const struct cl_plane *in,
++                    enum cl_sample type, unsigned count, vlc_tick_t date)
+ {
+-    filter_sys_t *sys = filter->p_sys;
+-    const vlc_tick_t now = mdate();
+-
+-    if (now >= sys->next_check)
+-    {
+-        bool on = access(sys->psz_on, F_OK) == 0;
+-        if (on != sys->on)
+-            Reset(sys);
+-        sys->on = on;
+-        sys->next_check = now + VLC_TICK_FROM_MS(500);
+-    }
+-    if (!sys->on || b->i_nb_samples == 0 || b->i_pts == VLC_TICK_INVALID)
+-        return b;
+-
+-    const unsigned nch = sys->channels;
+-    const unsigned rate = filter->fmt_in.audio.i_rate;
+     /* a jump in the dates (a seek, a gap): the entry so far stored */
+-    if (sys->samples > 0 && (b->i_pts > sys->end + VLC_TICK_FROM_MS(20)
+-                          || b->i_pts + VLC_TICK_FROM_MS(20) < sys->end))
++    if (sys->samples > 0 && (date > sys->end + VLC_TICK_FROM_MS(20)
++                          || date + VLC_TICK_FROM_MS(20) < sys->end))
+         Store(sys);
+ 
+     unsigned from = 0;
+-    while (from < b->i_nb_samples)
++    while (from < count)
+     {
+         if (sys->samples == 0)
+-            sys->date = b->i_pts + SamplesTime(from, rate);
+-        unsigned n = __MIN(b->i_nb_samples - from, sys->window - sys->samples);
+-        switch (filter->fmt_in.audio.i_format)
++            sys->date = date + SamplesTime(from, sys->rate);
++        unsigned n = __MIN(count - from, sys->window - sys->samples);
++        for (unsigned c = 0; c < sys->channels; c++)
+         {
+-            case VLC_CODEC_FL32: SUM(float, 1.f); break;
+-            case VLC_CODEC_S32N: SUM(int32_t, 1.f / 2147483648.f); break;
+-            case VLC_CODEC_S16N: SUM(int16_t, 1.f / 32768.f); break;
++            float peak = sys->peak[c], sum = 0.f;
++            switch (type)
++            {
++                case CL_FLT: SUM(float, 1.f); break;
++                case CL_S32: SUM(int32_t, 1.f / 2147483648.f); break;
++                case CL_S16: SUM(int16_t, 1.f / 32768.f); break;
++            }
++            sys->peak[c] = peak;
++            sys->sum[c] += sum;
+         }
+         sys->samples += n;
+         from += n;
+         if (sys->samples >= sys->window)
+             Store(sys);
+     }
+-    sys->end = b->i_pts + SamplesTime(b->i_nb_samples, rate);
++    sys->end = date + SamplesTime(count, sys->rate);
++}
++
++/* whether the panel is open; looked at five times a second */
++static bool PanelOpen(filter_sys_t *sys, vlc_tick_t now)
++{
++    if (now >= sys->next_check)
++    {
++        sys->on = access(sys->psz_on, F_OK) == 0;
++        sys->next_check = now + VLC_TICK_FROM_MS(200);
++    }
++    return sys->on;
++}
++
++/*****************************************************************************
++ * Decoded sound
++ *****************************************************************************/
++static block_t *Process(filter_t *filter, block_t *b)
++{
++    filter_sys_t *sys = filter->p_sys;
++
++    Show(sys, PanelOpen(sys, mdate()));
++    if (b->i_nb_samples == 0 || b->i_pts == VLC_TICK_INVALID)
++        return b;
++
++    enum cl_sample type;
++    unsigned size;
++    switch (filter->fmt_in.audio.i_format)
++    {
++        case VLC_CODEC_S32N: type = CL_S32; size = 4; break;
++        case VLC_CODEC_S16N: type = CL_S16; size = 2; break;
++        default:             type = CL_FLT; size = 4; break;
++    }
++    struct cl_plane in[AOUT_CHAN_MAX];
++    for (unsigned c = 0; c < sys->channels; c++)
++    {
++        in[c].p = b->p_buffer + c * size;
++        in[c].step = sys->channels;
++    }
++    Measure(sys, in, type, b->i_nb_samples, b->i_pts);
+     return b;
+ }
+ 
+ static void Flush(filter_t *filter)
+ {
+-    Reset(filter->p_sys);
++    Forget(filter->p_sys);
++}
++
++/*****************************************************************************
++ * A pass-through: decoded for its levels only
++ *****************************************************************************/
++#ifdef CHANLEVELS_AVCODEC
++static enum AVCodecID DecoderOf(vlc_fourcc_t codec)
++{
++    switch (codec)
++    {
++        case VLC_CODEC_A52:    return AV_CODEC_ID_AC3;
++        case VLC_CODEC_EAC3:   return AV_CODEC_ID_EAC3;
++        case VLC_CODEC_DTS:    return AV_CODEC_ID_DTS;
++        case VLC_CODEC_TRUEHD: return AV_CODEC_ID_TRUEHD;
++        case VLC_CODEC_MLP:    return AV_CODEC_ID_MLP;
++        default:               return AV_CODEC_ID_NONE;
++    }
++}
++
++static bool OpenDecoder(filter_t *filter)
++{
++    filter_sys_t *sys = filter->p_sys;
++    const AVCodec *codec =
++        avcodec_find_decoder(DecoderOf(filter->fmt_in.audio.i_format));
++
++    sys->pkt = av_packet_alloc();
++    sys->frame = av_frame_alloc();
++    if (codec == NULL || sys->pkt == NULL || sys->frame == NULL
++     || (sys->ctx = avcodec_alloc_context3(codec)) == NULL)
++        return false;
++    sys->ctx->thread_count = 1;
++    sys->ctx->sample_rate = filter->fmt_in.audio.i_rate;
++    sys->ctx->pkt_timebase = (AVRational) { 1, CLOCK_FREQ };
++    /* (AC-3, E-AC-3: the levels as they are mixed, no dynamic range control) */
++    av_opt_set_double(sys->ctx, "drc_scale", 0., AV_OPT_SEARCH_CHILDREN);
++
++    vlc_avcodec_lock();
++    int ret = avcodec_open2(sys->ctx, codec, NULL);
++    vlc_avcodec_unlock();
++    if (ret < 0)
++        return false;
++    sys->resync = true;
++    msg_Dbg(filter, "pass-through: %s decoded for its levels", codec->name);
++    return true;
++}
++
++static uint32_t ChannelOf(enum AVChannel ch)
++{
++    switch (ch)
++    {
++        case AV_CHAN_FRONT_LEFT:    return AOUT_CHAN_LEFT;
++        case AV_CHAN_FRONT_RIGHT:   return AOUT_CHAN_RIGHT;
++        case AV_CHAN_FRONT_CENTER:  return AOUT_CHAN_CENTER;
++        case AV_CHAN_LOW_FREQUENCY: return AOUT_CHAN_LFE;
++        case AV_CHAN_SIDE_LEFT:     return AOUT_CHAN_MIDDLELEFT;
++        case AV_CHAN_SIDE_RIGHT:    return AOUT_CHAN_MIDDLERIGHT;
++        case AV_CHAN_BACK_LEFT:     return AOUT_CHAN_REARLEFT;
++        case AV_CHAN_BACK_RIGHT:    return AOUT_CHAN_REARRIGHT;
++        case AV_CHAN_BACK_CENTER:   return AOUT_CHAN_REARCENTER;
++        default:                    return 0; /* (not one of VLC's) */
++    }
++}
++
++static void MeasureFrame(filter_sys_t *sys, const AVFrame *f)
++{
++    enum cl_sample type;
++    unsigned size;
++    const enum AVSampleFormat fmt = f->format;
++    switch (av_get_packed_sample_fmt(fmt))
++    {
++        case AV_SAMPLE_FMT_FLT: type = CL_FLT; size = 4; break;
++        case AV_SAMPLE_FMT_S32: type = CL_S32; size = 4; break;
++        case AV_SAMPLE_FMT_S16: type = CL_S16; size = 2; break;
++        default: return;
++    }
++    if (f->sample_rate <= 0 || f->nb_samples <= 0 || f->pts == AV_NOPTS_VALUE)
++        return;
++
++    const int count = f->ch_layout.nb_channels;
++    uint32_t mask = 0;
++    int from[AOUT_CHAN_MAX];
++    unsigned channels = 0;
++    for (unsigned k = 0; pi_vlc_chan_order_wg4[k] != 0; k++)
++        for (int i = 0; i < count; i++)
++            if (ChannelOf(av_channel_layout_channel_from_index(&f->ch_layout, i))
++                    == pi_vlc_chan_order_wg4[k])
++            {
++                mask |= pi_vlc_chan_order_wg4[k];
++                from[channels++] = i;
++                break;
++            }
++    if (channels == 0)
++        return;
++
++    struct cl_plane in[AOUT_CHAN_MAX];
++    for (unsigned c = 0; c < channels; c++)
++        if (av_sample_fmt_is_planar(fmt))
++            in[c] = (struct cl_plane) { f->extended_data[from[c]], 1 };
++        else
++            in[c] = (struct cl_plane) { f->data[0] + from[c] * size, count };
++
++    SetFormat(sys, mask, channels, f->sample_rate);
++    Show(sys, true);
++    Measure(sys, in, type, f->nb_samples, f->pts);
++}
++
++/* a TrueHD access unit with a major sync: the decoder starts at one */
++static bool MajorSync(const block_t *b)
++{
++    const uint8_t *p = b->p_buffer;
++    return b->i_buffer >= 8 && p[4] == 0xf8 && p[5] == 0x72 && p[6] == 0x6f
++        && (p[7] & 0xfe) == 0xba;
+ }
+ 
++static void Decode(filter_t *filter, const block_t *b)
++{
++    filter_sys_t *sys = filter->p_sys;
++
++    if (sys->resync)
++    {
++        if ((sys->ctx->codec_id == AV_CODEC_ID_TRUEHD
++          || sys->ctx->codec_id == AV_CODEC_ID_MLP) && !MajorSync(b))
++            return;
++        sys->resync = false;
++    }
++    if (av_new_packet(sys->pkt, b->i_buffer) < 0)
++        return;
++    memcpy(sys->pkt->data, b->p_buffer, b->i_buffer);
++    sys->pkt->pts = sys->pkt->dts = b->i_pts;
++    avcodec_send_packet(sys->ctx, sys->pkt); /* (a broken frame: the next one) */
++    av_packet_unref(sys->pkt);
++    while (avcodec_receive_frame(sys->ctx, sys->frame) == 0)
++    {
++        if (sys->frame->sample_rate > 0)
++            sys->decoded += SamplesTime(sys->frame->nb_samples,
++                                        sys->frame->sample_rate);
++        MeasureFrame(sys, sys->frame);
++        av_frame_unref(sys->frame);
++    }
++}
++
++static int64_t ThreadCpu(void)
++{
++    struct timespec ts;
++    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
++        return 0;
++    return ts.tv_sec * INT64_C(1000000000) + ts.tv_nsec;
++}
++
++/* what the decoding takes of a core; false: too much, it is given up */
++static bool Affordable(filter_t *filter)
++{
++    filter_sys_t *sys = filter->p_sys;
++
++    if (sys->decoded < CL_CPU_OVER)
++        return true;
++    const int64_t now = ThreadCpu();
++    const unsigned permille = (now - sys->cpu_ns) / sys->decoded;
++    msg_Dbg(filter, "pass-through: the levels' decoding takes %u.%u %% of a core",
++            permille / 10, permille % 10);
++    sys->cpu_ns = now;
++    sys->decoded = 0;
++    if (permille <= CL_CPU_MAX * 10)
++        return true;
++    msg_Warn(filter, "pass-through: no levels, their decoding takes too much here");
++    return false;
++}
++
++/* (under the lock) */
++static block_t *Dequeue(filter_sys_t *sys)
++{
++    block_t *b = sys->head;
++    if (b != NULL)
++    {
++        sys->head = b->p_next;
++        if (sys->head == NULL)
++            sys->last = &sys->head;
++        sys->bytes -= b->i_buffer;
++        b->p_next = NULL;
++    }
++    return b;
++}
++
++static block_t *DequeueAll(filter_sys_t *sys)
++{
++    block_t *b = sys->head;
++    sys->head = NULL;
++    sys->last = &sys->head;
++    sys->bytes = 0;
++    return b;
++}
++
++static void *Thread(void *data)
++{
++    filter_t *filter = data;
++    filter_sys_t *sys = filter->p_sys;
++
++#ifdef __linux__
++    setpriority(PRIO_PROCESS, gettid(), 10);
++#endif
++    sys->cpu_ns = ThreadCpu();
++
++    vlc_mutex_lock(&sys->lock);
++    while (!sys->quit)
++    {
++        const bool flush = sys->flush, gap = sys->gap;
++        if (!flush && !gap && (!sys->run || sys->head == NULL))
++        {
++            vlc_cond_wait(&sys->wait, &sys->lock);
++            continue;
++        }
++        sys->flush = sys->gap = false;
++        block_t *b = flush || gap ? NULL : Dequeue(sys);
++        vlc_mutex_unlock(&sys->lock);
++
++        bool ok = true;
++        if (flush || gap)
++        {
++            if (sys->ctx != NULL)
++                avcodec_flush_buffers(sys->ctx);
++            sys->resync = true;
++            if (flush)
++                Forget(sys);
++        }
++        else
++        {
++            ok = sys->ctx != NULL || OpenDecoder(filter);
++            if (ok)
++            {
++                Decode(filter, b);
++                ok = Affordable(filter);
++            }
++            block_Release(b);
++        }
++
++        vlc_mutex_lock(&sys->lock);
++        if (!ok)
++        {
++            sys->failed = true;
++            break;
++        }
++    }
++    vlc_mutex_unlock(&sys->lock);
++    if (sys->failed)
++    {
++        sys->shown = false;
++        sys->map->mask = 0;
++    }
++    return NULL;
++}
++
++/* the output's thread: the block goes on as it is, a copy waits to be decoded */
++static block_t *ProcessPassthrough(filter_t *filter, block_t *b)
++{
++    filter_sys_t *sys = filter->p_sys;
++    const vlc_tick_t now = mdate();
++
++    if (sys->dead)
++        return b;
++    const bool on = PanelOpen(sys, now);
++    block_t *copy = NULL, *old = NULL;
++    if (b->i_buffer > 0 && b->i_pts != VLC_TICK_INVALID)
++        copy = block_Duplicate(b);
++
++    vlc_mutex_lock(&sys->lock);
++    if (on != sys->run)
++    {
++        sys->run = on;
++        sys->gap = true;
++    }
++    if (copy != NULL)
++    {
++        copy->p_next = NULL;
++        *sys->last = copy;
++        sys->last = &copy->p_next;
++        sys->bytes += copy->i_buffer;
++    }
++    /* the ones heard by now: nobody asked for them (or the decoding is late) */
++    while (sys->head != NULL
++        && (sys->head->i_pts < now - CL_KEEP || sys->bytes > CL_KEEP_MAX))
++    {
++        block_t *drop = Dequeue(sys);
++        drop->p_next = old;
++        old = drop;
++        sys->gap |= sys->run; /* (closed: it starts anew when it opens) */
++    }
++    if (sys->failed)
++    {
++        sys->dead = true;
++        block_ChainRelease(DequeueAll(sys));
++    }
++    if (sys->gap || sys->run)
++        vlc_cond_signal(&sys->wait);
++    vlc_mutex_unlock(&sys->lock);
++    block_ChainRelease(old);
++    return b;
++}
++
++static void FlushPassthrough(filter_t *filter)
++{
++    filter_sys_t *sys = filter->p_sys;
++
++    vlc_mutex_lock(&sys->lock);
++    block_t *old = DequeueAll(sys);
++    sys->flush = true;
++    vlc_cond_signal(&sys->wait);
++    vlc_mutex_unlock(&sys->lock);
++    block_ChainRelease(old);
++}
++
++static void CloseDecoder(filter_sys_t *sys)
++{
++    vlc_mutex_lock(&sys->lock);
++    sys->quit = true;
++    vlc_cond_signal(&sys->wait);
++    vlc_mutex_unlock(&sys->lock);
++    vlc_join(sys->thread, NULL);
++    block_ChainRelease(sys->head);
++    vlc_cond_destroy(&sys->wait);
++    vlc_mutex_destroy(&sys->lock);
++    if (sys->ctx != NULL)
++    {
++        vlc_avcodec_lock();
++        avcodec_free_context(&sys->ctx);
++        vlc_avcodec_unlock();
++    }
++    av_frame_free(&sys->frame);
++    av_packet_free(&sys->pkt);
++}
++#endif /* CHANLEVELS_AVCODEC */
++
++/*****************************************************************************
++ * Open, Close
++ *****************************************************************************/
+ static int Open(vlc_object_t *obj)
+ {
++    static _Atomic uint32_t ids = 1;
+     filter_t *filter = (filter_t *)obj;
+     audio_format_t *in = &filter->fmt_in.audio;
++    bool passthrough = false;
++    unsigned nch = 0;
+ 
+-    if (in->channel_type != AUDIO_CHANNEL_TYPE_BITMAP || in->i_rate == 0)
+-        return VLC_EGENERIC;
+-    unsigned nch = aout_FormatNbChannels(in);
+-    if (nch == 0 || nch > AOUT_CHAN_MAX)
+-        return VLC_EGENERIC;
++#ifdef CHANLEVELS_AVCODEC
++    passthrough = DecoderOf(in->i_format) != AV_CODEC_ID_NONE;
++#endif
++    if (!passthrough)
++    {
++        if (in->channel_type != AUDIO_CHANNEL_TYPE_BITMAP || in->i_rate == 0
++         || !AOUT_FMT_LINEAR(in))
++            return VLC_EGENERIC;
++        nch = aout_FormatNbChannels(in);
++        if (nch == 0 || nch > AOUT_CHAN_MAX)
++            return VLC_EGENERIC;
++    }
+ 
+     char psz_path[192];
+     filter_sys_t *sys = calloc(1, sizeof(*sys));
+@@ -258,7 +764,42 @@ static int Open(vlc_object_t *obj)
+         free(sys);
+         return VLC_EGENERIC;
+     }
+-    sys->map = p;
++
++    struct cl_map *map = sys->map = p;
++    sys->id = atomic_fetch_add(&ids, 1);
++    sys->next_check = VLC_TICK_INVALID;
++    map->mask = 0; /* (until there is something to show) */
++    map->magic = CL_MAGIC;
++    map->owner = sys->id;
++    map->window_ms = CL_WINDOW_MS;
++    map->entries = CL_ENTRIES;
++    map->entry_size = sizeof(struct cl_entry);
++    Reset(sys);
++    filter->p_sys = sys;
++
++#ifdef CHANLEVELS_AVCODEC
++    if (passthrough)
++    {
++        map->format = in->i_format;
++        sys->passthrough = true;
++        sys->last = &sys->head;
++        vlc_mutex_init(&sys->lock);
++        vlc_cond_init(&sys->wait);
++        if (vlc_clone(&sys->thread, Thread, filter, VLC_THREAD_PRIORITY_LOW))
++        {
++            vlc_cond_destroy(&sys->wait);
++            vlc_mutex_destroy(&sys->lock);
++            munmap(sys->map, sizeof(struct cl_map));
++            free(sys);
++            return VLC_EGENERIC;
++        }
++        filter->pf_audio_filter = ProcessPassthrough;
++        filter->pf_flush = FlushPassthrough;
++        msg_Dbg(filter, "channel levels of a pass-through, %4.4s %u Hz",
++                (const char *)&in->i_format, in->i_rate);
++        return VLC_SUCCESS;
++    }
++#endif
+ 
+     /* the input as it comes when it is one of these: nothing converted */
+     if (in->i_format != VLC_CODEC_FL32 && in->i_format != VLC_CODEC_S32N
+@@ -266,25 +807,9 @@ static int Open(vlc_object_t *obj)
+         in->i_format = VLC_CODEC_FL32;
+     aout_FormatPrepare(in);
+     filter->fmt_out.audio = *in;
+-
+-    sys->channels = nch;
+-    sys->window = __MAX(1u, in->i_rate * CL_WINDOW_MS / 1000);
+-    sys->next_check = VLC_TICK_INVALID;
+-    Reset(sys);
+-
+-    struct cl_map *map = sys->map;
+-    map->mask = 0; /* (a reader meanwhile: no channels) */
+-    map->magic = CL_MAGIC;
+-    map->channels = nch;
+-    map->rate = in->i_rate;
+     map->format = in->i_format;
+-    map->window_ms = CL_WINDOW_MS;
+-    map->entries = CL_ENTRIES;
+-    map->entry_size = sizeof(struct cl_entry);
+-    atomic_thread_fence(memory_order_release);
+-    map->mask = in->i_physical_channels;
++    SetFormat(sys, in->i_physical_channels, nch, in->i_rate);
+ 
+-    filter->p_sys = sys;
+     filter->pf_audio_filter = Process;
+     filter->pf_flush = Flush;
+     msg_Dbg(filter, "channel levels of %u channels (0x%x), %4.4s %u Hz", nch,
+@@ -297,7 +822,12 @@ static void Close(vlc_object_t *obj)
+     filter_t *filter = (filter_t *)obj;
+     filter_sys_t *sys = filter->p_sys;
+ 
+-    sys->map->mask = 0; /* no sound measured: a passthrough, a stop */
++#ifdef CHANLEVELS_AVCODEC
++    if (sys->passthrough)
++        CloseDecoder(sys);
++#endif
++    if (sys->map->owner == sys->id) /* (not another player's, opened since) */
++        sys->map->mask = 0;
+     munmap(sys->map, sizeof(struct cl_map));
+     free(sys);
+ }
+diff --git a/src/audio_output/filters.c b/src/audio_output/filters.c
+index 585379e7c3..70d84a4ae4 100644
+--- a/src/audio_output/filters.c
++++ b/src/audio_output/filters.c
+@@ -481,6 +481,32 @@ static int AppendRemapFilter(vlc_object_t *obj, aout_filters_t *restrict filters
+     return ret;
+ }
+ 
++/**
++ * A pass-through output has no audio filters: its blocks go out as they are.
++ * The one that only looks at them (chanlevels: each channel's level, for the
++ * player's panel) is added all the same when --audio-filter asks for it.
++ */
++static void AppendPassthroughLevels(vlc_object_t *obj, aout_filters_t *filters,
++                                    const audio_sample_format_t *infmt)
++{
++    char *str = var_InheritString (obj, "audio-filter");
++    if (str == NULL)
++        return;
++
++    bool found = false;
++    char *p = str, *name;
++    while ((name = strsep (&p, " :")) != NULL)
++        found |= !strcmp (name, "chanlevels");
++    free (str);
++    if (!found)
++        return;
++
++    filter_t *filter = CreateFilter (obj, "audio filter", "chanlevels", NULL,
++                                     infmt, infmt, NULL, true);
++    if (filter != NULL)
++        filters->tab[filters->count++] = filter;
++}
++
+ #undef aout_FiltersNew
+ /**
+  * Sets a chain of audio filters up.
+@@ -523,11 +549,12 @@ aout_filters_t *aout_FiltersNew (vlc_object_t *obj,
+ 
+     if (!AOUT_FMT_LINEAR(outfmt))
+     {   /* Non-linear output: just convert formats, no filters/visu */
++        AppendPassthroughLevels (obj, filters, infmt);
+         if (!AOUT_FMTS_IDENTICAL(infmt, outfmt))
+         {
+             aout_FormatsPrint (obj, "pass-through:", infmt, outfmt);
+-            filters->tab[0] = FindConverter(obj, infmt, outfmt);
+-            if (filters->tab[0] == NULL)
++            filters->tab[filters->count] = FindConverter(obj, infmt, outfmt);
++            if (filters->tab[filters->count] == NULL)
+             {
+                 msg_Err (obj, "cannot setup pass-through");
+                 goto error;
+-- 
+2.47.3
+
