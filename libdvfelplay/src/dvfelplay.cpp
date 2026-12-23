@@ -96,7 +96,7 @@
 #define DRM_FORMAT_ABGR2101010 0x30334241 /* 'AB30' */
 #endif
 
-#define DVFP_VERSION "2026.12.20.1"
+#define DVFP_VERSION "2026.12.23.1"
 
 namespace
 {
@@ -150,6 +150,14 @@ constexpr int EL_STALL_MS = 1500;
 // between two vsyncs keeps the cadence of the previous frame (1 ms jitter of
 // the desired times is 0.024 period at 24 Hz, 0.06 at 60 Hz)
 constexpr double SNAP_CHAIN_ZONE = 0.15;
+// A frame is shown at its vsync when it is queued before the display takes the
+// frames of that vsync, about 2 ms after the vsync before it (Z9X 8K). Frames
+// queued right at that moment go one vsync or the other by the jitter of their
+// release: two in one vsync (one dropped), none in the next. This long before
+// it is safe (the release jitters by up to 6 ms).
+constexpr int64_t LATCH_MARGIN_NS = 12000000;
+// the player's release before the desired time until it is measured
+constexpr int64_t LATCH_LEAD_NS = 44500000;
 
 // test switches (adb shell setprop ...), read once a second while composing
 constexpr const char* PROP_DITHER = "debug.dvfp.dither";   // 0 round, 1 dither (default), 2 half
@@ -164,6 +172,7 @@ constexpr const char* PROP_DUMP = "debug.dvfp.dump";       // n: dump n composed
 constexpr const char* PROP_LEAD = "debug.dvfp.lead_ms";    // lead time (test), default: the module's out_lead_ms
 constexpr const char* PROP_VSYNC = "debug.dvfp.vsync";     // 1: render time snapping statistics every second
 constexpr const char* PROP_SNAP_CHAIN = "debug.dvfp.snap_chain"; // 0: the nearest vsync only (test)
+constexpr const char* PROP_LATCH = "debug.dvfp.latch";           // 0: no safe distance to the display's latch (test)
 constexpr const char* PROP_SNAP_PHASE = "debug.dvfp.snap_phase"; // us: frames put this far after a slot border (test)
 
 // ---------------------------------------------------------------------------
@@ -861,14 +870,27 @@ public:
     return *t;
   }
 
+  // The frames released only shortly ahead (a Zidoo's FEL: its decoder hands
+  // them out composed, about 40 ms ahead of their time): at 24 Hz the release
+  // of some playbacks came right when the display takes the frames of the
+  // vsync, 3 to 7 frames a second dropped until the next seek (djnice/
+  // cinefuze#260). On: Snap picks a vsync far enough for every frame.
+  void SetShortLead(bool on)
+  {
+    std::lock_guard<std::mutex> lk(m_snapLock);
+    m_shortLead = on;
+  }
+
   int64_t Snap(int64_t desired)
   {
     const int64_t last = m_last, period = m_period;
+    int64_t lead;
     {
       // test statistics: how far ahead the player releases its frames
       timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
       const int64_t margin = desired - (int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec);
+      lead = margin;
       m_snapN++;
       m_snapSum += margin;
       if (margin < 0)
@@ -887,6 +909,8 @@ public:
       m_chain = PropInt(PROP_SNAP_CHAIN, 1) != 0;
       m_phase = PropInt(PROP_SNAP_PHASE, INT_MIN);
       m_off = m_offPeriod = 0;
+      m_leadN = 0;
+      m_latch = PropInt(PROP_LATCH, 1) != 0;
       m_stats = PropInt(PROP_VSYNC, 0) == 1;
       m_d = {};
       m_cbN = 0;
@@ -922,7 +946,7 @@ public:
     }
     desired += m_off;
     // the vsync nearest to the desired time, half a period before it
-    const double x = double(desired - last) / double(period);
+    const double x = double(desired + LatchShift(lead, period) - last) / double(period);
     int64_t k = int64_t(std::floor(x + 0.5));
     if (m_chain && m_prevV && desired > m_prevD && desired - m_prevD < 4 * period)
     {
@@ -964,6 +988,38 @@ public:
   }
 
 private:
+  // How much later than the desired time the vsync is looked for, so that the
+  // nearest one is never closer than its latch and the margin (SetShortLead):
+  // the vsync is at most half a period before the time looked for, its latch
+  // one period before the vsync. From the median of the player's last leads
+  // (constant in a playback but for frames that came late); a step of it
+  // moves the frames by a vsync once, so only when it really changed. 0 with
+  // a lead long enough: every other player path. Under m_snapLock.
+  int64_t LatchShift(int64_t lead, int64_t period)
+  {
+    if (!m_shortLead || !m_latch)
+      return 0;
+    if (lead > 0 && lead < 500000000)
+      m_leads[m_leadN++ % LEADS] = lead;
+    if (m_leadN >= LEADS)
+    {
+      int64_t l[LEADS];
+      std::copy(m_leads, m_leads + LEADS, l);
+      std::nth_element(l, l + LEADS / 2, l + LEADS);
+      if (std::llabs(l[LEADS / 2] - m_lead) > 5000000)
+      {
+        LOGI("vsync snapping: the frames come %.1f ms ahead (%.1f before)", l[LEADS / 2] / 1e6, m_lead / 1e6);
+        m_lead = l[LEADS / 2];
+      }
+    }
+    return std::max<int64_t>(0, period * 3 / 2 + LATCH_MARGIN_NS - m_lead);
+  }
+
+  static constexpr int LEADS = 15;
+  bool m_shortLead = false, m_latch = true;
+  int64_t m_leads[LEADS] = {}, m_lead = LATCH_LEAD_NS;
+  int m_leadN = 0;
+
   typedef void (*FrameCb64)(int64_t, void*);
   struct AChoreographer;
   AChoreographer* (*m_getInstance)() = nullptr;
@@ -1813,6 +1869,7 @@ bool dvfp::Start(int width, int height)
     }
     m_elThread = std::thread(&dvfp::ZidooElThread, this);
     m_started = true;
+    VsyncTracker::Get().SetShortLead(true);
     const int sfd = open(AppFile("dvfp_fel").c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (sfd >= 0)
     {
@@ -1938,6 +1995,8 @@ void dvfp::Stop()
     m_gpuThread.join();
   if (m_sc2DoneThread.joinable())
     m_sc2DoneThread.join();
+  if (m_zidoo)
+    VsyncTracker::Get().SetShortLead(false);
   if (m_zUsePts)
   {
     // the firmware's value back (the decoders started after this one read it)
