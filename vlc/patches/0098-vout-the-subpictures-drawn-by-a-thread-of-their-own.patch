@@ -1,0 +1,645 @@
+From 861dbb1b966c25241a10c006b45366b6fe195cad Mon Sep 17 00:00:00 2001
+From: djnice <djnice@freemail.hu>
+Date: Thu, 24 Dec 2026 10:41:29 +0000
+Subject: [PATCH] vout: the subpictures drawn by a thread of their own
+
+A picture of an opaque Android surface is released for its time by the
+vout thread, and the same thread renders the subpictures, waits for a
+buffer of their surface and draws them. At a subtitle's change that takes
+up to some 100 ms, and the pictures that become due meanwhile are given to
+the display late: pictures released 140 ms ahead stand it, Dolby Vision
+FEL ones on the Zidoo firmwares (at most 40 ms ahead) do not.
+
+A display whose subpictures have a surface of their own may now set
+sub_prepare and sub_display (Android's does for opaque pictures): the core
+then calls them from a thread that alone renders and shows the
+subpictures, the last picture's ones. What is asked of the spu (a new
+subpicture, a cleared channel, the margin...) is left to that thread too,
+in order, as the spu's lock is held while it renders. The subpictures
+come at their picture's date as before, or as soon as they are drawn.
+
+Message-Id: <20261224-vout-subpicture-thread@djnice>
+---
+ include/vlc_vout_display.h             |  15 ++
+ modules/video_output/android/display.c | 124 +++++++++----
+ src/video_output/video_output.c        | 241 +++++++++++++++++++++++--
+ src/video_output/vout_internal.h       |  33 ++++
+ 4 files changed, 364 insertions(+), 49 deletions(-)
+
+diff --git a/include/vlc_vout_display.h b/include/vlc_vout_display.h
+index 80761c8762..0f4250f9c5 100644
+--- a/include/vlc_vout_display.h
++++ b/include/vlc_vout_display.h
+@@ -332,6 +332,21 @@ struct vout_display_t {
+     /* Manage pending event (optional) */
+     void       (*manage)(vout_display_t *) VLC_DEPRECATED;
+ 
++    /* Subpictures drawn apart from the pictures (optional, both or none).
++     *
++     * A module whose subpictures have a surface of their own sets them in its
++     * open function. The core may then set sub_apart and call them from a
++     * thread of its own, so that no picture waits for a subpicture's
++     * rendering, blending or buffer: prepare and display get no subpicture
++     * and must leave the subpictures' surface alone while sub_apart is set.
++     *
++     * sub_prepare draws a subpicture (NULL: none any more) and returns true
++     * if there is something new to show, sub_display shows it.
++     */
++    bool       (*sub_prepare)(vout_display_t *, subpicture_t *);
++    void       (*sub_display)(vout_display_t *);
++    bool       sub_apart;
++
+     /* Private place holder for the vout_display_t module (optional)
+      *
+      * A module is free to use it as it wishes.
+diff --git a/modules/video_output/android/display.c b/modules/video_output/android/display.c
+index 2f40722eec..f039e248b9 100644
+--- a/modules/video_output/android/display.c
++++ b/modules/video_output/android/display.c
+@@ -88,6 +88,8 @@ static const vlc_fourcc_t subpicture_chromas[] =
+ static picture_pool_t   *Pool  (vout_display_t *, unsigned);
+ static void             Prepare(vout_display_t *, picture_t *, subpicture_t *);
+ static void             Display(vout_display_t *, picture_t *, subpicture_t *);
++static bool             SubPrepare(vout_display_t *, subpicture_t *);
++static void             SubDisplay(vout_display_t *);
+ static int              Control(vout_display_t *, int, va_list);
+ 
+ typedef struct android_window android_window;
+@@ -131,6 +133,10 @@ struct vout_display_sys_t
+     android_window *p_sub_window;
+ 
+     bool b_displayed;
++    /* the subtitles surface's format asked for by the vout thread; taken over
++     * by the next drawing (maybe on the subpictures' thread) */
++    vlc_mutex_t sub_lock;
++    video_format_t sub_fmt;
+     bool b_sub_invalid;
+     filter_t *p_spu_blend;
+     picture_t *p_sub_pic;
+@@ -244,7 +250,7 @@ static void FixSubtitleFormat(vout_display_sys_t *sys)
+ 
+     if (!sys->p_sub_window)
+         return;
+-    p_subfmt = &sys->p_sub_window->fmt;
++    p_subfmt = &sys->sub_fmt;
+ 
+     video_format_ApplyRotation(&fmt, &sys->p_window->fmt);
+ 
+@@ -291,6 +297,7 @@ static void FixSubtitleFormat(vout_display_sys_t *sys)
+         i_height = i_video_height;
+     }
+ 
++    vlc_mutex_lock(&sys->sub_lock);
+     p_subfmt->i_width =
+     p_subfmt->i_visible_width = i_width;
+     p_subfmt->i_height =
+@@ -300,6 +307,7 @@ static void FixSubtitleFormat(vout_display_sys_t *sys)
+     p_subfmt->i_sar_num = 1;
+     p_subfmt->i_sar_den = 1;
+     sys->b_sub_invalid = true;
++    vlc_mutex_unlock(&sys->sub_lock);
+ }
+ 
+ #define ALIGN_16_PIXELS( x ) ( ( ( x ) + 15 ) / 16 * 16 )
+@@ -660,6 +668,7 @@ static int OpenCommon(vout_display_t *vd)
+         return VLC_ENOMEM;
+     }
+ 
++    vlc_mutex_init(&sys->sub_lock);
+     sys->embed = embed;
+     sys->p_awh = p_awh;
+     sys->anw = AWindowHandler_getANativeWindowAPI(sys->p_awh);
+@@ -721,6 +730,7 @@ static int OpenCommon(vout_display_t *vd)
+     sys->p_sub_window = AndroidWindow_New(vd, &sub_fmt, AWindow_Subtitles, false);
+     if (sys->p_sub_window) {
+ 
++        sys->sub_fmt = sys->p_sub_window->fmt;
+         FixSubtitleFormat(sys);
+         sys->i_sub_last_order = -1;
+ 
+@@ -740,6 +750,10 @@ static int OpenCommon(vout_display_t *vd)
+     vd->display = Display;
+     vd->control = Control;
+     vd->info.is_slow = !sys->p_window->b_opaque;
++    if (sys->p_window->b_opaque && sys->p_sub_window) {
++        vd->sub_prepare = SubPrepare;
++        vd->sub_display = SubDisplay;
++    }
+ 
+     return VLC_SUCCESS;
+ 
+@@ -861,6 +875,7 @@ static void Close(vlc_object_t *p_this)
+         vout_display_DeleteWindow(vd, sys->embed);
+     }
+ 
++    vlc_mutex_destroy(&sys->sub_lock);
+     free(sys);
+ }
+ 
+@@ -1257,47 +1272,20 @@ static picture_pool_t *Pool(vout_display_t *vd, unsigned requested_count)
+     return sys->pool;
+ }
+ 
+-static void Prepare(vout_display_t *vd, picture_t *picture,
+-                    subpicture_t *subpicture)
++static void SubtitlesPrepare(vout_display_t *vd, subpicture_t *subpicture)
+ {
+     vout_display_sys_t *sys = vd->sys;
+-    VLC_UNUSED(picture);
+-
+-    if (sys->p_window->b_opaque
+-     && AndroidOpaquePicture_CanReleaseAtTime(picture->p_sys))
+-    {
+-        vlc_tick_t now = mdate();
+-        /* Before the subtitles (locking their surface may wait for a
+-         * buffer, blending takes time), and also when the date has just
+-         * passed (the subtitle rendered before took the time): released
+-         * without a time, from Display, a picture is shown at once, and a
+-         * Dolby Vision picture of mediacodec is dated ahead of its display
+-         * time (lead time), it would reach the display that much early and
+-         * take the vsync of the frame before it (a drop). */
+-        /* The first picture of a seek, shown at once (forced) while the others
+-         * are waited for: its date is still of the clock before the seek's
+-         * end. Less than a second ahead it was released for that date, the
+-         * display held it that long with every picture behind it, and those
+-         * came that much late (up to 0.9 s without a picture, then some 60
+-         * dropped). (Forced as still in time: at most 25 ms ahead.) */
+-        const vlc_tick_t max_ahead = picture->b_force ? INT64_C(60000)
+-                                                      : INT64_C(1000000);
+-        if (picture->date - now <= max_ahead)
+-            AndroidOpaquePicture_ReleaseAtTime(picture->p_sys, picture->date);
+-        else
+-        {
+-            /* Way too early (paused: the picture of a seek, a next frame):
+-             * at once, but with a time - released without one (from
+-             * Display), Amlogic's video layer showed another picture for
+-             * a vsync before it now and then */
+-            msg_Dbg(vd, "picture way too early to release at time: now");
+-            AndroidOpaquePicture_ReleaseAtTime(picture->p_sys, now);
+-        }
+-    }
+ 
+     if (subpicture && sys->p_sub_window) {
+-        if (sys->b_sub_invalid) {
++        vlc_mutex_lock(&sys->sub_lock);
++        const bool b_invalid = sys->b_sub_invalid;
++        if (b_invalid) {
+             sys->b_sub_invalid = false;
++            sys->p_sub_window->fmt = sys->sub_fmt;
++        }
++        vlc_mutex_unlock(&sys->sub_lock);
++
++        if (b_invalid) {
+             if (sys->p_sub_pic) {
+                 picture_Release(sys->p_sub_pic);
+                 sys->p_sub_pic = NULL;
+@@ -1340,6 +1328,66 @@ static void Prepare(vout_display_t *vd, picture_t *picture,
+     }
+ }
+ 
++/* The subpictures' own thread: the subtitles surface alone, never the
++ * video's (vout_display_t.sub_prepare) */
++static bool SubPrepare(vout_display_t *vd, subpicture_t *subpicture)
++{
++    vout_display_sys_t *sys = vd->sys;
++
++    SubtitlesPrepare(vd, subpicture);
++    return sys->p_sub_pic && sys->p_sub_pic->p_sys->b_locked;
++}
++
++static void SubDisplay(vout_display_t *vd)
++{
++    vout_display_sys_t *sys = vd->sys;
++
++    AndroidWindow_UnlockPicture(sys, sys->p_sub_window, sys->p_sub_pic, true);
++}
++
++static void Prepare(vout_display_t *vd, picture_t *picture,
++                    subpicture_t *subpicture)
++{
++    vout_display_sys_t *sys = vd->sys;
++    VLC_UNUSED(picture);
++
++    if (sys->p_window->b_opaque
++     && AndroidOpaquePicture_CanReleaseAtTime(picture->p_sys))
++    {
++        vlc_tick_t now = mdate();
++        /* Before the subtitles (locking their surface may wait for a
++         * buffer, blending takes time), and also when the date has just
++         * passed (the subtitle rendered before took the time): released
++         * without a time, from Display, a picture is shown at once, and a
++         * Dolby Vision picture of mediacodec is dated ahead of its display
++         * time (lead time), it would reach the display that much early and
++         * take the vsync of the frame before it (a drop). */
++        /* The first picture of a seek, shown at once (forced) while the others
++         * are waited for: its date is still of the clock before the seek's
++         * end. Less than a second ahead it was released for that date, the
++         * display held it that long with every picture behind it, and those
++         * came that much late (up to 0.9 s without a picture, then some 60
++         * dropped). (Forced as still in time: at most 25 ms ahead.) */
++        const vlc_tick_t max_ahead = picture->b_force ? INT64_C(60000)
++                                                      : INT64_C(1000000);
++        if (picture->date - now <= max_ahead)
++            AndroidOpaquePicture_ReleaseAtTime(picture->p_sys, picture->date);
++        else
++        {
++            /* Way too early (paused: the picture of a seek, a next frame):
++             * at once, but with a time - released without one (from
++             * Display), Amlogic's video layer showed another picture for
++             * a vsync before it now and then */
++            msg_Dbg(vd, "picture way too early to release at time: now");
++            AndroidOpaquePicture_ReleaseAtTime(picture->p_sys, now);
++        }
++    }
++
++    /* (else the subpictures' own thread does it: SubPrepare) */
++    if (!vd->sub_apart)
++        SubtitlesPrepare(vd, subpicture);
++}
++
+ static void Display(vout_display_t *vd, picture_t *picture,
+                     subpicture_t *subpicture)
+ {
+@@ -1352,7 +1400,7 @@ static void Display(vout_display_t *vd, picture_t *picture,
+ 
+     picture_Release(picture);
+ 
+-    if (sys->p_sub_pic)
++    if (!vd->sub_apart && sys->p_sub_pic)
+         AndroidWindow_UnlockPicture(sys, sys->p_sub_window, sys->p_sub_pic,
+                                     true);
+ 
+diff --git a/src/video_output/video_output.c b/src/video_output/video_output.c
+index 7ac44cd570..aa7d4b544c 100644
+--- a/src/video_output/video_output.c
++++ b/src/video_output/video_output.c
+@@ -964,6 +964,212 @@ static picture_t *ConvertRGB32AndBlend(vout_thread_t *vout, picture_t *pic,
+     return NULL;
+ }
+ 
++/*****************************************************************************
++ * The subpictures' own thread
++ *****************************************************************************/
++enum {
++    SUB_CMD_PUT,
++    SUB_CMD_CLEAR,
++    SUB_CMD_SOURCES,
++    SUB_CMD_FILTERS,
++    SUB_CMD_MARGIN,
++    SUB_CMD_OFFSET,
++};
++
++static void SubExecute(vout_thread_t *vout, int type, void *ptr, int64_t value)
++{
++    spu_t *spu = vout->p->spu;
++
++    switch (type) {
++    case SUB_CMD_PUT:
++        spu_PutSubpicture(spu, ptr);
++        break;
++    case SUB_CMD_CLEAR:
++        spu_ClearChannel(spu, value);
++        break;
++    case SUB_CMD_SOURCES:
++        spu_ChangeSources(spu, ptr);
++        break;
++    case SUB_CMD_FILTERS:
++        spu_ChangeFilters(spu, ptr);
++        break;
++    case SUB_CMD_MARGIN:
++        spu_ChangeMargin(spu, value);
++        break;
++    case SUB_CMD_OFFSET:
++        spu_OffsetSubtitleDate(spu, value);
++        break;
++    }
++}
++
++static void SubExecuteAll(vout_thread_t *vout, vout_sub_cmd_t *cmd)
++{
++    while (cmd) {
++        vout_sub_cmd_t *next = cmd->next;
++        SubExecute(vout, cmd->type, cmd->ptr, cmd->value);
++        if (cmd->type == SUB_CMD_SOURCES || cmd->type == SUB_CMD_FILTERS)
++            free(cmd->ptr);
++        free(cmd);
++        cmd = next;
++    }
++}
++
++/* Asked of the spu by the vout thread: the spu's lock is held while it
++ * renders, so it is left to the subpictures' thread where that runs */
++static void SubSend(vout_thread_t *vout, int type, void *ptr, int64_t value)
++{
++    vout_sub_thread_t *subs = &vout->p->subs;
++
++    if (subs->running) {
++        vout_sub_cmd_t *cmd = malloc(sizeof(*cmd));
++        if (likely(cmd != NULL)) {
++            cmd->next  = NULL;
++            cmd->type  = type;
++            cmd->ptr   = ptr;
++            cmd->value = value;
++            if ((type == SUB_CMD_SOURCES || type == SUB_CMD_FILTERS) && ptr)
++                cmd->ptr = strdup(ptr);
++
++            vlc_mutex_lock(&subs->lock);
++            *subs->cmds_last = cmd;
++            subs->cmds_last = &cmd->next;
++            vlc_cond_signal(&subs->wait);
++            vlc_mutex_unlock(&subs->lock);
++            return;
++        }
++    }
++    SubExecute(vout, type, ptr, value);
++}
++
++static void *SubThread(void *data)
++{
++    vout_thread_t *vout = data;
++    vout_sub_thread_t *subs = &vout->p->subs;
++    vout_display_t *vd = vout->p->display.vd;
++
++    vlc_mutex_lock(&subs->lock);
++    while (!subs->stop) {
++        if (!subs->has_job && !subs->cmds) {
++            vlc_cond_wait(&subs->wait, &subs->lock);
++            continue;
++        }
++
++        vout_sub_cmd_t *cmds = subs->cmds;
++        subs->cmds = NULL;
++        subs->cmds_last = &subs->cmds;
++        const bool has_job = subs->has_job;
++        subs->has_job = false;
++        const unsigned turn = subs->turn;
++        video_format_t fmt = subs->job.fmt;
++        video_format_t source = subs->job.source;
++        const vlc_tick_t subtitle_date = subs->job.subtitle_date;
++        const vlc_tick_t osd_date = subs->job.osd_date;
++        const vlc_tick_t date = subs->job.date;
++        vlc_mutex_unlock(&subs->lock);
++
++        SubExecuteAll(vout, cmds);
++
++        if (has_job) {
++            subpicture_t *subpic = spu_Render(vout->p->spu,
++                                              vd->info.subpicture_chromas,
++                                              &fmt, &source,
++                                              subtitle_date, osd_date, false);
++            if (vd->sub_prepare(vd, subpic)) {
++                /* with its picture; the next picture's turn: it is past */
++                vlc_mutex_lock(&subs->lock);
++                while (!subs->stop && subs->turn == turn && mdate() < date)
++                    vlc_cond_timedwait(&subs->wait, &subs->lock, date);
++                vlc_mutex_unlock(&subs->lock);
++                vd->sub_display(vd);
++            }
++            if (subpic)
++                subpicture_Delete(subpic);
++        }
++        vlc_mutex_lock(&subs->lock);
++    }
++    vlc_mutex_unlock(&subs->lock);
++    return NULL;
++}
++
++static void SubThreadStart(vout_thread_t *vout)
++{
++    vout_sub_thread_t *subs = &vout->p->subs;
++    vout_display_t *vd = vout->p->display.vd;
++
++    if (!vd->sub_prepare || !vd->sub_display ||
++        !vd->info.subpicture_chromas || *vd->info.subpicture_chromas == 0)
++        return;
++
++    memset(subs, 0, sizeof(*subs));
++    subs->cmds_last = &subs->cmds;
++    vlc_mutex_init(&subs->lock);
++    vlc_cond_init(&subs->wait);
++    vd->sub_apart = true;
++    if (vlc_clone(&subs->thread, SubThread, vout, VLC_THREAD_PRIORITY_LOW)) {
++        vd->sub_apart = false;
++        vlc_cond_destroy(&subs->wait);
++        vlc_mutex_destroy(&subs->lock);
++        return;
++    }
++    subs->running = true;
++    msg_Dbg(vout, "subpictures drawn by a thread of their own");
++}
++
++static void SubThreadStop(vout_thread_t *vout)
++{
++    vout_sub_thread_t *subs = &vout->p->subs;
++
++    if (!subs->running)
++        return;
++    vlc_mutex_lock(&subs->lock);
++    subs->stop = true;
++    vlc_cond_signal(&subs->wait);
++    vlc_mutex_unlock(&subs->lock);
++    vlc_join(subs->thread, NULL);
++    subs->running = false;
++    vout->p->display.vd->sub_apart = false;
++    /* (what was still asked of the spu: the next display shows it) */
++    SubExecuteAll(vout, subs->cmds);
++    subs->cmds = NULL;
++    vlc_cond_destroy(&subs->wait);
++    vlc_mutex_destroy(&subs->lock);
++}
++
++/* The subpictures of a picture: the last one asked for is drawn */
++static void SubRender(vout_thread_t *vout, const video_format_t *fmt,
++                      const video_format_t *source, vlc_tick_t subtitle_date,
++                      vlc_tick_t osd_date, vlc_tick_t date)
++{
++    vout_sub_thread_t *subs = &vout->p->subs;
++
++    vlc_mutex_lock(&subs->lock);
++    subs->job.fmt              = *fmt;
++    subs->job.fmt.p_palette    = NULL;
++    subs->job.source           = *source;
++    subs->job.source.p_palette = NULL;
++    subs->job.subtitle_date    = subtitle_date;
++    subs->job.osd_date         = osd_date;
++    subs->job.date             = date;
++    subs->has_job = true;
++    subs->turn++;
++    vlc_cond_signal(&subs->wait);
++    vlc_mutex_unlock(&subs->lock);
++}
++
++/* A flush: the date waited for is of before it */
++static void SubFlush(vout_thread_t *vout)
++{
++    vout_sub_thread_t *subs = &vout->p->subs;
++
++    if (!subs->running)
++        return;
++    vlc_mutex_lock(&subs->lock);
++    subs->has_job = false;
++    subs->turn++;
++    vlc_cond_signal(&subs->wait);
++    vlc_mutex_unlock(&subs->lock);
++}
++
+ static int ThreadDisplayRenderPicture(vout_thread_t *vout, bool is_forced)
+ {
+     vout_thread_sys_t *sys = vout->p;
+@@ -1057,11 +1263,14 @@ static int ThreadDisplayRenderPicture(vout_thread_t *vout, bool is_forced)
+ 
+     video_format_t fmt_spu_rot;
+     video_format_ApplyRotation(&fmt_spu_rot, &fmt_spu);
+-    subpicture_t *subpic = spu_Render(vout->p->spu,
+-                                      subpicture_chromas, &fmt_spu_rot,
+-                                      &vd->source,
+-                                      render_subtitle_date, render_osd_date,
+-                                      do_snapshot);
++    const bool do_apart_spu = do_dr_spu && vout->p->subs.running;
++    subpicture_t *subpic = NULL;
++    if (!do_apart_spu)
++        subpic = spu_Render(vout->p->spu,
++                            subpicture_chromas, &fmt_spu_rot,
++                            &vd->source,
++                            render_subtitle_date, render_osd_date,
++                            do_snapshot);
+     /*
+      * Perform rendering
+      *
+@@ -1157,6 +1366,11 @@ static int ThreadDisplayRenderPicture(vout_thread_t *vout, bool is_forced)
+         }
+     }
+ 
++    /* after the picture is given to the display: it goes first */
++    if (do_apart_spu)
++        SubRender(vout, &fmt_spu_rot, &vd->source, render_subtitle_date,
++                  render_osd_date, is_forced ? 0 : todisplay->date);
++
+     vout_chrono_Stop(&vout->p->render);
+ #if 0
+         {
+@@ -1257,12 +1471,12 @@ static int ThreadDisplayPicture(vout_thread_t *vout, vlc_tick_t *deadline)
+ static void ThreadDisplaySubpicture(vout_thread_t *vout,
+                                     subpicture_t *subpicture)
+ {
+-    spu_PutSubpicture(vout->p->spu, subpicture);
++    SubSend(vout, SUB_CMD_PUT, subpicture, 0);
+ }
+ 
+ static void ThreadFlushSubpicture(vout_thread_t *vout, int channel)
+ {
+-    spu_ClearChannel(vout->p->spu, channel);
++    SubSend(vout, SUB_CMD_CLEAR, NULL, channel);
+ }
+ 
+ static void ThreadDisplayOsdTitle(vout_thread_t *vout, const char *string)
+@@ -1277,17 +1491,17 @@ static void ThreadDisplayOsdTitle(vout_thread_t *vout, const char *string)
+ 
+ static void ThreadChangeSubSources(vout_thread_t *vout, const char *filters)
+ {
+-    spu_ChangeSources(vout->p->spu, filters);
++    SubSend(vout, SUB_CMD_SOURCES, (void *)filters, 0);
+ }
+ 
+ static void ThreadChangeSubFilters(vout_thread_t *vout, const char *filters)
+ {
+-    spu_ChangeFilters(vout->p->spu, filters);
++    SubSend(vout, SUB_CMD_FILTERS, (void *)filters, 0);
+ }
+ 
+ static void ThreadChangeSubMargin(vout_thread_t *vout, int margin)
+ {
+-    spu_ChangeMargin(vout->p->spu, margin);
++    SubSend(vout, SUB_CMD_MARGIN, NULL, margin);
+ }
+ 
+ static void ThreadChangePause(vout_thread_t *vout, bool is_paused, vlc_tick_t date)
+@@ -1304,7 +1518,7 @@ static void ThreadChangePause(vout_thread_t *vout, bool is_paused, vlc_tick_t da
+         picture_fifo_OffsetDate(vout->p->decoder_fifo, duration);
+         if (vout->p->displayed.decoded)
+             vout->p->displayed.decoded->date += duration;
+-        spu_OffsetSubtitleDate(vout->p->spu, duration);
++        SubSend(vout, SUB_CMD_OFFSET, NULL, duration);
+ 
+         ThreadFilterFlush(vout, false);
+     } else {
+@@ -1340,6 +1554,7 @@ static void ThreadFlush(vout_thread_t *vout, bool below, vlc_tick_t date)
+ 
+     picture_fifo_Flush(vout->p->decoder_fifo, date, below);
+     vout_FilterFlush(vout->p->display.vd);
++    SubFlush(vout);
+ }
+ 
+ static void ThreadStep(vout_thread_t *vout, vlc_tick_t *duration)
+@@ -1555,6 +1770,8 @@ static int ThreadStart(vout_thread_t *vout, vout_display_state_t *state)
+     vout->p->spu_blend_chroma        = 0;
+     vout->p->spu_blend               = NULL;
+ 
++    SubThreadStart(vout);
++
+     video_format_Print(VLC_OBJECT(vout), "original format", &vout->p->original);
+     return VLC_SUCCESS;
+ error:
+@@ -1573,6 +1790,8 @@ error:
+ 
+ static void ThreadStop(vout_thread_t *vout, vout_display_state_t *state)
+ {
++    SubThreadStop(vout);
++
+     if (vout->p->spu_blend)
+         filter_DeleteBlend(vout->p->spu_blend);
+ 
+diff --git a/src/video_output/vout_internal.h b/src/video_output/vout_internal.h
+index 6232df1329..81d67e291b 100644
+--- a/src/video_output/vout_internal.h
++++ b/src/video_output/vout_internal.h
+@@ -43,6 +43,38 @@
+  */
+ #define VOUT_MAX_PICTURES (20)
+ 
++/* The subpictures' own thread (a display with sub_prepare/sub_display): it
++ * alone renders and shows them, and it does what is asked of the spu, in
++ * order. The vout thread never waits for it */
++typedef struct vout_sub_cmd_t vout_sub_cmd_t;
++struct vout_sub_cmd_t
++{
++    vout_sub_cmd_t *next;
++    int             type;
++    void           *ptr;
++    int64_t         value;
++};
++
++typedef struct
++{
++    bool            running;    /* vout thread only */
++    vlc_thread_t    thread;
++    vlc_mutex_t     lock;
++    vlc_cond_t      wait;
++    /* under the lock */
++    bool            stop;
++    vout_sub_cmd_t *cmds, **cmds_last;
++    bool            has_job;
++    unsigned        turn;       /* another one: the date waited for is past */
++    struct {
++        video_format_t fmt;
++        video_format_t source;
++        vlc_tick_t     subtitle_date;
++        vlc_tick_t     osd_date;
++        vlc_tick_t     date;    /* when to show it, 0: at once */
++    } job;
++} vout_sub_thread_t;
++
+ /* */
+ struct vout_thread_sys_t
+ {
+@@ -67,6 +99,7 @@ struct vout_thread_sys_t
+     spu_t           *spu;
+     vlc_fourcc_t    spu_blend_chroma;
+     filter_t        *spu_blend;
++    vout_sub_thread_t subs;
+ 
+     /* Video output window */
+     vout_window_t   *window;
+-- 
+2.47.3
+

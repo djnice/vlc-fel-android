@@ -324,7 +324,7 @@ the first MVC file is to play in 3D.
   - libdvfelplay: `dvfel_vp` installed before the root access goes back off (r24 and older firmware); a declined module is
     not left for the next start, one allowed over an older version holds after a boot.
   - 0098: the subpictures are drawn by a thread of their own, no picture waits for a subtitle's change - up to 24 pictures
-    were lost in 40 s of a FEL film with PGS subtitles on a Zidoo, none now.
+    were lost in 40 s of a FEL film with PGS subtitles on a Zidoo, none or one now.
 - **In the source: [CineFuze 2.0.1](https://github.com/djnice/cinefuze/releases/tag/v2.0.1)** (its libVLC is 2.0's with VLC
   0095–0097; its libdvfelplay `2026.12.23.1` bundles the same kernel modules):
   - libdvfelplay on Zidoo firmwares: a FEL picture is no longer released right when the display takes them - about one
