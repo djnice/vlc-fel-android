@@ -401,18 +401,20 @@ void VpStep(const std::string& d, dvfp_ask_fn ask, void* opaque, bool persist, b
   const std::string key = std::string(DVFEL_VP_VERSION) + " over " + (loaded.empty() ? "none" : loaded),
                     ko = d + "/dvfel_vp.ko", script = d + "/dvfel_vp_load.sh", declinedF = d + "/dvfel_vp_declined",
                     allowedF = d + "/dvfel_vp_allowed";
-  {
+  // (only once allowed: the app loads what is there at its start after a boot, a module declined was loaded then)
+  const auto writeFiles = [&]() {
     std::ofstream f(ko, std::ios::binary | std::ios::trunc);
     f.write(reinterpret_cast<const char*>(koData), static_cast<std::streamsize>(koSize));
     std::ofstream sc(script, std::ios::trunc);
     sc << VP_SCRIPT;
-    if (!f || !sc)
-    {
-      Log(ANDROID_LOG_WARN, "video processor: cannot write its files");
-      vresult = DVFP_MODULE_FAILED;
-      return;
-    }
-  }
+    f.close();
+    sc.close();
+    if (f && sc)
+      return true;
+    Log(ANDROID_LOG_WARN, "video processor: cannot write its files");
+    vresult = DVFP_MODULE_FAILED;
+    return false;
+  };
   if (access("/system/bin/su", X_OK) != 0 && access("/system/xbin/su", X_OK) != 0)
   {
     Log(ANDROID_LOG_WARN, "video processor: no su, dvfel_vp not loaded");
@@ -429,7 +431,10 @@ void VpStep(const std::string& d, dvfp_ask_fn ask, void* opaque, bool persist, b
       vresult = DVFP_MODULE_DECLINED;
       return;
     }
-    const bool yes = allowed || ReadLine(allowedF) == key ||
+    // (allowed over an older one: also with none loaded, as after the next boot on r25)
+    const std::string before = ReadLine(allowedF);
+    const bool yes = allowed || before == key ||
+                     (loaded.empty() && before.rfind(std::string(DVFEL_VP_VERSION) + " over ", 0) == 0) ||
                      (ask && ask(opaque, "Video processor", VpQuestion(loaded, persist).c_str()) > 0);
     if (!yes)
     {
@@ -438,6 +443,8 @@ void VpStep(const std::string& d, dvfp_ask_fn ask, void* opaque, bool persist, b
       vresult = DVFP_MODULE_DECLINED;
       return;
     }
+    if (!writeFiles())
+      return;
     std::ofstream(allowedF, std::ios::trunc) << key << '\n';
     Run(std::string("getprop ") + ROOT_PROP, nullptr, &previous);
     Run(std::string("setprop ") + ROOT_PROP + " 1", "root access");
@@ -458,6 +465,8 @@ void VpStep(const std::string& d, dvfp_ask_fn ask, void* opaque, bool persist, b
   }
   else
   {
+    if (!writeFiles())
+      return;
     std::ofstream(allowedF, std::ios::trunc) << key << '\n';
   }
   const int rc = Run("timeout 60 su -c 'sh " + script + " " + ko + (persist ? " persist" : "") + "'", "video processor");
