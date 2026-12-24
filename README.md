@@ -316,6 +316,15 @@ the first MVC file is to play in 3D.
 
 ## Changes
 
+- **In the source: [CineFuze 2.0.2](https://github.com/djnice/cinefuze/releases/tag/v2.0.2)** (its libVLC is 2.0.1's with
+  VLC 0098; its libdvfelplay `2026.12.24.1` bundles `dvfel 2026.12.20.1` and `dvfel_vp 2026.12.24.1`):
+  - `dvfel_vp 2026.12.24.1`, Dolby Vision tone mapping: the Dolby core's signal is full range, the module took it as
+    limited - black was raised, what is darker than 0.1 nit was lost in it, and the peak stayed under the one asked for
+    (535 nits for 800). HDR10 output: the film's MaxFALL is sent with the MaxCLL.
+  - libdvfelplay: `dvfel_vp` installed before the root access goes back off (r24 and older firmware); a declined module is
+    not left for the next start, one allowed over an older version holds after a boot.
+  - 0098: the subpictures are drawn by a thread of their own, no picture waits for a subtitle's change - up to 24 pictures
+    were lost in 40 s of a FEL film with PGS subtitles on a Zidoo, none now.
 - **In the source: [CineFuze 2.0.1](https://github.com/djnice/cinefuze/releases/tag/v2.0.1)** (its libVLC is 2.0's with VLC
   0095–0097; its libdvfelplay `2026.12.23.1` bundles the same kernel modules):
   - libdvfelplay on Zidoo firmwares: a FEL picture is no longer released right when the display takes them - about one

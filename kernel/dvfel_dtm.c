@@ -573,6 +573,11 @@ static void dtm_work_fn(struct work_struct *w)
 	}
 }
 
+/* the film's own MaxFALL (its content light level SEI, on the base layer's frames only; 0: it has none, or not yet) */
+static u32 dtm_src_fall;
+module_param(dtm_src_fall, uint, 0444);
+static struct delayed_work dtm_pkt_work;	/* (below: the HDR10 packet, sent again) */
+
 /* decoder thread: a frame is ready (display order); only its description is taken here */
 static int dtm_ready_pre(struct kprobe *kp, struct pt_regs *regs)
 {
@@ -583,6 +588,16 @@ static int dtm_ready_pre(struct kprobe *kp, struct pt_regs *regs)
 
 	if (!vf)
 		return 0;
+	/* (the enhancement layer's frames have no light levels: a value stays until the next start) */
+	if (vf->prop.master_display_colour.content_light_level.present_flag == 1) {
+		u32 fall = vf->prop.master_display_colour.content_light_level.max_pic_average;
+
+		if (fall && fall <= 10000 && fall != READ_ONCE(dtm_src_fall)) {
+			WRITE_ONCE(dtm_src_fall, fall);
+			if (READ_ONCE(dtm_on) == 3)
+				schedule_delayed_work(&dtm_pkt_work, 0);
+		}
+	}
 	c0 = &vf->canvas0_config[0];
 	c1 = &vf->canvas0_config[1];
 	if ((vf->flag & VFRAME_FLAG_VIDEO_SECURE) || vf->mem_sec || (vf->type & VIDTYPE_NO_DW) ||
@@ -1049,6 +1064,8 @@ static void dtm_md_make(u32 t)
 	md->luminance[0] = t;
 	md->luminance[1] = 50;		/* 0.005 nits */
 	md->max_content = t;
+	/* (the mapped film's average is never above its own; without this the display shows no MaxFALL, #275) */
+	md->max_frame_average = min(READ_ONCE(dtm_src_fall), t);
 }
 
 /*
@@ -1065,6 +1082,7 @@ static int dtm_pkt_pre(struct kprobe *kp, struct pt_regs *regs)
 	if (m == 3 || (m == 5 && dtm_amdv_on && dtm_amdv_on() && dtm_amdv_mode && dtm_amdv_mode() == 2)) {
 		if (regs->regs[0] != (unsigned long)&dtm_md_hdr)
 			dtm_pkt_rw++;
+		WRITE_ONCE(dtm_md_hdr.max_frame_average, min(READ_ONCE(dtm_src_fall), dtm_md_hdr.max_content));
 		regs->regs[0] = (unsigned long)&dtm_md_hdr;
 	}
 	return 0;
@@ -1160,8 +1178,10 @@ module_param_cb(dtm_stage_regs, &dtm_stage_regs_ops, NULL, 0400);
  * output's target, and our curve maps that to the display's peak. Measured on the .60 (S928X, fw 261101, 12-13):
  *   - core1 works before the scaler; VD1's HDR2 stage comes after it and before the VPP output (its CRC changes with
  *     the stage, back to the same value with the stage bypassed); core3 then turns the IPT into the output.
- *   - the stage gets the Dolby core's IPT (10-bit in the VPP; in HDR10 / SDR output I is limited, 64 + 876, as core3's
- *     ipt_scale 0xdb0 says), and core3's d2c is Dolby's standard IPT -> L'M'S' (1.15).
+ *   - the stage gets the Dolby core's IPT (10-bit in the VPP), and core3's d2c is Dolby's standard IPT -> L'M'S' (1.15).
+ *     I is full range in every output: core3's ipt_scale 0xdb0 (HDR10 / SDR output) makes its OUTPUT limited. Until
+ *     2026.12.24.1 the matrices took I as limited: black came out as 119 instead of 77 (10-bit), what is under 0.1 nit
+ *     was lost in it, and the peak was 535 nits for 800 (#275; measured on the .189 with the VPP's pixel probe).
  *   - so the stage can run IPT -> L'M'S' (in matrix) -> PQ EOTF -> our gains (OOTF, max(L,M,S)) -> PQ OETF ->
  *     L'M'S' -> IPT (out matrix) and core3, core2 (the menus) and the HDMI format stay Dolby's.
  *   - L'M'S' -> IPT needs 4.455 / -4.851 in P's row, beyond the 13-bit (+-4) fields: the out matrix gives P / 2 and
@@ -1180,11 +1200,11 @@ module_param_cb(dtm_stage_regs, &dtm_stage_regs_ops, NULL, 0400);
 #define DTM5_CG_COEF1	0x25
 #define DTM5_MI_EN	0x3b
 #define DTM5_MO_EN	0x3c
-#define DTM5_IN_SIG	((1196u << 16) | 100u)	/* our first in-matrix word: the stage is set up */
-/* rows L', M', S'; columns I (limited: 1024 / 876), P, T; 1024 = 1.0 */
-static const int dtm5_mi[9] = { 1196, 100, 210, 1196, -117, 136, 1196, 33, -692 };
-/* rows I (x 876 / 1023, + 64), P / 2, T / 2 */
-static const int dtm5_mo[9] = { 351, 350, 175, 2283, -2486, 203, 413, 183, -596 };
+#define DTM5_IN_SIG	((1024u << 16) | 100u)	/* our first in-matrix word: the stage is set up */
+/* rows L', M', S'; columns I, P, T; 1024 = 1.0 */
+static const int dtm5_mi[9] = { 1024, 100, 210, 1024, -117, 136, 1024, 33, -692 };
+/* rows I, P / 2, T / 2 */
+static const int dtm5_mo[9] = { 410, 409, 205, 2283, -2486, 203, 413, 183, -596 };
 static ulong dtm5_setups, dtm5_gain_writes, dtm5_idle;
 module_param(dtm5_setups, ulong, 0444);
 module_param(dtm5_gain_writes, ulong, 0444);
@@ -1315,21 +1335,21 @@ static void dtm5_setup(int n)
 		dtm5_put_mtx(b + DTM5_IN, dtm5_mi);
 		VSYNC_WR_MPEG_REG(b + DTM5_IOFF, 0);
 		VSYNC_WR_MPEG_REG(b + DTM5_IOFF + 1, 0);
-		VSYNC_WR_MPEG_REG(b + DTM5_IOFF + 2, ((-64 & 0x1fff) << 16) | (-512 & 0x1fff));
+		VSYNC_WR_MPEG_REG(b + DTM5_IOFF + 2, -512 & 0x1fff);	/* I 0, P -512 */
 		VSYNC_WR_MPEG_REG(b + DTM5_IOFF + 3, -512 & 0x1fff);
 		VSYNC_WR_MPEG_REG(b + DTM5_MI_EN, 1);
 		dtm_put_oetf(s);
 		dtm_put_gamut_off(s);
 		dtm5_put_mtx(b + HDR2_MTXO, dtm5_mo);
-		VSYNC_WR_MPEG_REG(b + DTM5_OOFF, (64 << 16) | 512);
+		VSYNC_WR_MPEG_REG(b + DTM5_OOFF, 512);			/* I 0, P 512 */
 		VSYNC_WR_MPEG_REG(b + DTM5_OOFF + 1, 512);
 		VSYNC_WR_MPEG_REG(b + DTM5_OOFF + 2, 0);
 		VSYNC_WR_MPEG_REG(b + DTM5_OOFF + 3, 0);
 		VSYNC_WR_MPEG_REG(b + DTM5_MO_EN, 1);
 		/* chroma gain x2 on P / 2, T / 2 (index: I's row; 0x3ff = 1.0 as Amlogic writes its LUTs; 12-bit norm.) */
 		VSYNC_WR_MPEG_REG(b + DTM5_CG_OFFT, (512 << 16) | 512);
-		VSYNC_WR_MPEG_REG(b + DTM5_CG_COEF0, ((350 << 2) << 16) | (351 << 2));
-		VSYNC_WR_MPEG_REG(b + DTM5_CG_COEF1, (0x1000 << 16) | (175 << 2));
+		VSYNC_WR_MPEG_REG(b + DTM5_CG_COEF0, ((409 << 2) << 16) | (410 << 2));
+		VSYNC_WR_MPEG_REG(b + DTM5_CG_COEF1, (0x1000 << 16) | (205 << 2));
 		{
 			u32 lut[DTM_CG_N];
 
@@ -1727,6 +1747,7 @@ static int dtm_start(int mode)
 	spin_unlock_irqrestore(&dtm_tag_lock, flags);
 	dtm_have_prev = false;
 	dtm_maxw = 0;
+	WRITE_ONCE(dtm_src_fall, 0);
 	dtm_frames = dtm_cuts = dtm_skipped = dtm_dropped = 0;
 	dtm_calls = dtm_matched = dtm_newest = dtm_stock = 0;
 	dtm_shown = 0;
