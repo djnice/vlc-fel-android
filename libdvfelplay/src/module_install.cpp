@@ -352,6 +352,9 @@ std::string VpQuestion(const std::string& loaded, bool persist)
   for (const auto& f : features)
     if (loaded < f.since)
       list += std::string("\n• ") + f.what;
+  // (a fix, not a feature: told only over a module that has the fault)
+  if (!loaded.empty() && loaded >= "2026.12.18.2" && loaded < "2026.12.24.1")
+    list += "\n• Dolby Vision films with tone mapping: correct blacks, shadows and highlights";
   return std::string("This app's video processor needs its own kernel module (dvfel_vp ") + DVFEL_VP_VERSION +
          (loaded.empty() ? std::string("") : ", in place of the loaded " + loaded) + "), loaded beside the Dolby Vision "
          "FEL module:" + (list.empty() ? std::string("\n• its fixes since then") : list) +
@@ -613,13 +616,19 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
   }
 
   const int rc = Run("timeout 90 su -c 'sh " + script + " " + ko + "'", "module install");
+  unlink(ko.c_str());
+  const bool ready = Ready();
+  // the video processor beside it (the user's yes just now covers it), before root access goes back off: that is
+  // init's "stop sud" some time after the property, which kills what runs as root by then - su still answered here,
+  // and dvfel_vp's installation was cut off
+  if (ready)
+    VpStep(d, ask, opaque, true, true);
   if (switched)
   {
     Run(std::string("setprop ") + ROOT_PROP + " '" + previous + "'", "root access");
     Log(ANDROID_LOG_INFO, "root access restored to '%s'", previous.c_str());
   }
-  unlink(ko.c_str());
-  if (!Ready())
+  if (!ready)
   {
     Log(ANDROID_LOG_WARN, "kernel module installation failed (status %d)", rc);
     SetMsg(msg, msg_size, "kernel module not installed (see the log, tag dvfelplay)");
@@ -628,8 +637,6 @@ int dvfp_module_install(const char* dir, dvfp_ask_fn ask, void* opaque, char* ms
   unlink(declined.c_str());
   Log(ANDROID_LOG_INFO, "kernel module %s installed", version);
   SetMsg(msg, msg_size, "kernel module installed");
-  // (the video processor beside it: the user's yes just now covers it)
-  VpStep(d, ask, opaque, true, true);
   return result = DVFP_MODULE_INSTALLED;
 }
 
